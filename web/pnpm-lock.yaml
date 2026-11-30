@@ -248,7 +248,7 @@ importers:
         version: 10.0.1(eslint@10.16.0(jiti@2.7.0)(supports-color@7.2.0))
       '@intlify/eslint-plugin-vue-i18n':
         specifier: 4.5.1
-        version: 4.5.1(eslint@10.16.0(jiti@2.7.0)(supports-color@7.2.0))(jsonc-eslint-parser@3.3.1)(supports-color@7.2.0)(vue-eslint-parser@10.4.2(eslint@10.16.0(jiti@2.7.0)(supports-color@7.2.0))(supports-color@7.2.0))(yaml-eslint-parser@2.1.0)
+        version: 4.5.1(eslint@10.16.0(jiti@2.7.0)(supports-color@7.2.0))(jsonc-eslint-parser@3.3.2)(supports-color@7.2.0)(vue-eslint-parser@10.4.2(eslint@10.16.0(jiti@2.7.0)(supports-color@7.2.0))(supports-color@7.2.0))(yaml-eslint-parser@2.1.0)
       '@types/node':
         specifier: ^26.6.11
         version: 26.6.11
@@ -1412,8 +1412,8 @@ packages:
     resolution: {integrity: sha512-P8BjAsXvZS+VIDUI11hHCQEv74YT67YUi5JJFNWIqL235sBmjX4+qx9Muvls5ivyNENctx46xQLQ3aTuE7ssaQ==}
     engines: {node: '>=6'}
 
-  caniuse-lite@1.0.30001828:
-    resolution: {integrity: sha512-7MWeT+3DlrpuDybTWHl4Zb1Z80Z1fLLnOXuBjDXebzDVcqnEWUlV8JcbASg8B8BhcW8QT2UiR1KAtzYFIZHZYA==}
+  caniuse-lite@1.0.30001829:
+    resolution: {integrity: sha512-FeVvlaVr3r+cdHIYXyZhtVkqroSYjYaoNxItxQNjusurUE+IqODawDsbzk02HJgi2RdKiaGGFm+EKbXku+yITg==}
 
   chai@6.3.0:
     resolution: {integrity: sha512-XWAtwJ6OHO+tj0EKCs0Y2UamnyOxseZWltU4x2U2wh8g4AigdjwvtUjvLP2tqkA/avxHEtzxNaqGq/YGNwckKg==}
@@ -1472,8 +1472,8 @@ packages:
     resolution: {integrity: sha512-SL0cVuEdETEp7pN0FuZb01toc3vnODEfVUCooxG1SJN0yIirh7JMb9X9bvfCFf0vzzbT68RdbKDHYTiWy7a7iw==}
     engines: {node: '>=22'}
 
-  cross-spawn@7.0.6:
-    resolution: {integrity: sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==}
+  cross-spawn@7.1.1:
+    resolution: {integrity: sha512-5C1f5EJPk6MZcJQRmWrfv8T5Vo+9H/OIZTOJdrTAZlmQDeMdmZxMQD6IHJMkvmF253SajbDvJ8UHJy3xjj9tyA==}
     engines: {node: '>= 8'}
 
   csstype@3.2.4:
@@ -2012,8 +2012,8 @@ packages:
     engines: {node: '>=6'}
     hasBin: true
 
-  jsonc-eslint-parser@3.3.1:
-    resolution: {integrity: sha512-ou+y76iMQWyvAloVlBJymqNLWGdUeBwVKtxV8OMMcK14FHGF6MDh7hjQGAG5KB9bbE0yo5QOEBqF7ixYDWwU3g==}
+  jsonc-eslint-parser@3.3.2:
+    resolution: {integrity: sha512-Z726fSTq3bePK984qIYVhJhUaWkBtjBSm7mdvoz5aHjaU4sH8ap5aLYZor4iw9kSwMx2QObceKddWnoWIPANsg==}
     engines: {node: ^20.19.0 || ^22.13.0 || >=24}
 
   kdbush@3.0.0:
@@ -2202,8 +2202,8 @@ packages:
   muggle-string@0.4.1:
     resolution: {integrity: sha512-VNTrAak/KhO2i8dqqnqnAHOa3cYBwXEZe9h+D5h/1ZqFSTEFHdM65lR7RoIqq3tBBYavsOXV84NoHXZ0AkPyqQ==}
 
-  muggle-string@1.0.5:
-    resolution: {integrity: sha512-p3QA1y3s9L+FVrdjgtzOtG84A0x8mM7Z/hEjY2VkOsLWyjgsGZmXHNbnAtLjMDX4uDg9oTeGHj8E+siSs9WIfA==}
+  muggle-string@1.0.6:
+    resolution: {integrity: sha512-kB/+YLCZXJP3ippQ1c3NG376og/Qz+pfojyYHKFQYf+2b43HJwGDy9tEY3HQfeAcrwqiuYg/Oe1ICQeNSviDTw==}
     engines: {node: '>=12'}
 
   murmurhash-js@1.0.0:
@@ -2547,11 +2547,11 @@ packages:
   tinyqueue@3.0.0:
     resolution: {integrity: sha512-gRa9gwYU3ECmQYv3lslts5hxuIa90veaEcxDYuu3QGOIAEM2mOZkVHp48ANJuu1CURtRdHKUBY5Lm1tHV+sD4g==}
 
-  tldts-core@7.6.2:
-    resolution: {integrity: sha512-/ZG+gignPzfgtpWNnbS7AKcU1ptt9jDqhIlr7vHOaw/Psz6HjXyB2CeFS3RrUGYwER/Q4F6IS8+9rZuYfRUz+Q==}
+  tldts-core@7.6.3:
+    resolution: {integrity: sha512-HjQiEhyxofqR2GM1cOp8CSwMYoKpmz/guhmZniTUayo7W/8d6uXebMelNanMFwRz0jKcMIprTzQDLuPdDyTBNA==}
 
-  tldts@7.6.2:
-    resolution: {integrity: sha512-IylRLICacWmPVf5tQIOvKkZzf2Vp8qJT3bAZox+3bWXj5P/pn45PC1a9l86loP7D/ywbSt/h/NnyIoR0fg4utA==}
+  tldts@7.6.3:
+    resolution: {integrity: sha512-x/ocO0PagQVYQHoAk19SsR9j/ylnRLU82sugMUl9eGdHGHgw46NLzopvcYDUCW/kgVFwJe/syU9dMjbrS2e5cQ==}
     hasBin: true
 
   topojson-client@3.1.0:
@@ -3343,7 +3343,7 @@ snapshots:
       '@intlify/core-base': 11.4.24
       '@intlify/shared': 11.4.24
 
-  '@intlify/eslint-plugin-vue-i18n@4.5.1(eslint@10.16.0(jiti@2.7.0)(supports-color@7.2.0))(jsonc-eslint-parser@3.3.1)(supports-color@7.2.0)(vue-eslint-parser@10.4.2(eslint@10.16.0(jiti@2.7.0)(supports-color@7.2.0))(supports-color@7.2.0))(yaml-eslint-parser@2.1.0)':
+  '@intlify/eslint-plugin-vue-i18n@4.5.1(eslint@10.16.0(jiti@2.7.0)(supports-color@7.2.0))(jsonc-eslint-parser@3.3.2)(supports-color@7.2.0)(vue-eslint-parser@10.4.2(eslint@10.16.0(jiti@2.7.0)(supports-color@7.2.0))(supports-color@7.2.0))(yaml-eslint-parser@2.1.0)':
     dependencies:
       '@eslint/eslintrc': 3.3.7(supports-color@7.2.0)
       '@intlify/core-base': 11.4.24
@@ -3358,7 +3358,7 @@ snapshots:
       is-language-code: 3.1.0
       js-yaml: 4.3.2
       json5: 2.2.3
-      jsonc-eslint-parser: 3.3.1
+      jsonc-eslint-parser: 3.3.2
       parse5: 7.3.0
       semver: 7.8.6
       synckit: 0.11.13
@@ -4218,7 +4218,7 @@ snapshots:
   browserslist@4.29.6:
     dependencies:
       baseline-browser-mapping: 2.11.40
-      caniuse-lite: 1.0.30001828
+      caniuse-lite: 1.0.30001829
       electron-to-chromium: 1.5.495
       node-releases: 2.0.66
       update-browserslist-db: 1.4.0(browserslist@4.29.6)
@@ -4237,7 +4237,7 @@ snapshots:
 
   callsites@3.1.0: {}
 
-  caniuse-lite@1.0.30001828: {}
+  caniuse-lite@1.0.30001829: {}
 
   chai@6.3.0: {}
 
@@ -4284,7 +4284,7 @@ snapshots:
 
   cookie@2.0.2: {}
 
-  cross-spawn@7.0.6:
+  cross-spawn@7.1.1:
     dependencies:
       path-key: 3.1.1
       shebang-command: 2.0.0
@@ -4533,7 +4533,7 @@ snapshots:
       '@humanwhocodes/retry': 0.4.3
       '@types/estree': 1.0.11
       ajv: 6.15.0
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.1
       debug: 4.4.3(supports-color@7.2.0)
       escape-string-regexp: 4.0.0
       eslint-scope: 9.1.2
@@ -4632,7 +4632,7 @@ snapshots:
 
   foreground-child@3.3.1:
     dependencies:
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.1
       signal-exit: 4.1.0
 
   fsevents@2.3.3:
@@ -4791,7 +4791,7 @@ snapshots:
 
   json5@2.2.3: {}
 
-  jsonc-eslint-parser@3.3.1:
+  jsonc-eslint-parser@3.3.2:
     dependencies:
       acorn: 8.19.0
       eslint-visitor-keys: 5.0.1
@@ -4983,7 +4983,7 @@ snapshots:
 
   muggle-string@0.4.1: {}
 
-  muggle-string@1.0.5: {}
+  muggle-string@1.0.6: {}
 
   murmurhash-js@1.0.0: {}
 
@@ -5289,11 +5289,11 @@ snapshots:
 
   tinyqueue@3.0.0: {}
 
-  tldts-core@7.6.2: {}
+  tldts-core@7.6.3: {}
 
-  tldts@7.6.2:
+  tldts@7.6.3:
     dependencies:
-      tldts-core: 7.6.2
+      tldts-core: 7.6.3
 
   topojson-client@3.1.0:
     dependencies:
@@ -5303,7 +5303,7 @@ snapshots:
 
   tough-cookie@6.1.0:
     dependencies:
-      tldts: 7.6.2
+      tldts: 7.6.3
 
   tr46@7.0.0:
     dependencies:
@@ -5531,7 +5531,7 @@ snapshots:
       local-pkg: 2.0.0
       magic-string: 1.4.5
       mlly: 1.8.2
-      muggle-string: 1.0.5
+      muggle-string: 1.0.6
       nostics: 1.4.0
       pathe: 2.0.3
       picomatch: 4.0.7
