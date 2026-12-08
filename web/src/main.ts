@@ -10,7 +10,8 @@ import { useAuthStore } from './stores/auth'
 import pinia from './stores/pinia'
 
 async function enableMocking() {
-  if (!import.meta.env.DEV || !__VITE_API_MOCKING__) {
+  // `VITE_*` arrives as a string from the root .env (`envDir` in vite.config.ts).
+  if (!import.meta.env.DEV || import.meta.env.VITE_API_MOCKING !== 'true') {
     return
   }
 

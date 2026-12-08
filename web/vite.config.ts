@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url'
 import tailwindcss from '@tailwindcss/vite'
 import vue from '@vitejs/plugin-vue'
 import { msw } from 'msw/vite'
@@ -5,13 +6,15 @@ import { defineConfig, loadEnv } from 'vite'
 import { compression, defineAlgorithm } from 'vite-plugin-compression2'
 import vueDevTools from 'vite-plugin-vue-devtools'
 
+const moduleRoot = fileURLToPath(new URL('..', import.meta.url))
+
 export default defineConfig(({ mode }) => {
-  const env = loadEnv(mode, process.cwd(), '')
+  // Only `PORT` is needed here for the dev proxy; `VITE_*` is loaded by `envDir`
+  // into `import.meta.env`, so a manual `define` would duplicate that source of truth.
+  const env = loadEnv(mode, moduleRoot, 'PORT')
 
   return {
-    define: {
-      __VITE_API_MOCKING__: env.VITE_API_MOCKING === 'true',
-    },
+    envDir: moduleRoot,
     plugins: [
       tailwindcss(),
       vueDevTools(),
@@ -32,7 +35,9 @@ export default defineConfig(({ mode }) => {
     // the two tsconfigs. Off by default upstream because it costs a little resolution work per
     // import; for a single alias that is the right trade.
     resolve: { tsconfigPaths: true },
-    server: { proxy: { '/api': { target: 'http://localhost:8080' } } },
+    server: {
+      proxy: { '/api': { target: `http://localhost:${env.PORT || '8080'}` } },
+    },
     build: { target: 'es2022' },
   }
 })
