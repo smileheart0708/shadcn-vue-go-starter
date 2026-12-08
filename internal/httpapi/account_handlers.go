@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 
+	"github.com/go-chi/chi/v5"
 	"main/internal/authorization"
 	"main/internal/avatar"
 )
@@ -188,7 +189,7 @@ func (api *API) deleteAccountHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) avatarHandler(w http.ResponseWriter, r *http.Request) {
-	fullPath, err := api.avatars.Path(r.PathValue("filename"))
+	fullPath, err := api.avatars.Path(chi.URLParam(r, "filename"))
 	if err != nil {
 		http.NotFound(w, r)
 		return

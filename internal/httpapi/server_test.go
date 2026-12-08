@@ -107,6 +107,32 @@ func TestSetupRequiredBlocksNormalAuthRoutesUntilInitialized(t *testing.T) {
 	decodeErrorCode(t, rec.Body.Bytes(), string(CodeSetupRequired))
 }
 
+// TestUnmatchedAPIPathHonorsSetupBoundary locks the routing contract chi now owns:
+// before setup every unknown /api path answers setup_required, after setup it is a
+// plain 404. Without this the bootstrap NotFound handler could silently regress.
+func TestUnmatchedAPIPathHonorsSetupBoundary(t *testing.T) {
+	t.Parallel()
+
+	ctx := newTestContext(t)
+
+	preReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/does-not-exist", nil)
+	preRec := httptest.NewRecorder()
+	ctx.handler.ServeHTTP(preRec, preReq)
+	if preRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("uninitialized install: expected status %d, got %d: %s", http.StatusServiceUnavailable, preRec.Code, preRec.Body.String())
+	}
+	decodeErrorCode(t, preRec.Body.Bytes(), string(CodeSetupRequired))
+
+	performSetup(t, ctx)
+
+	postReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/does-not-exist", nil)
+	postRec := httptest.NewRecorder()
+	ctx.handler.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusNotFound {
+		t.Fatalf("installed: expected status %d, got %d: %s", http.StatusNotFound, postRec.Code, postRec.Body.String())
+	}
+}
+
 func TestOwnerCanCreateManagedUserByDefault(t *testing.T) {
 	t.Parallel()
 

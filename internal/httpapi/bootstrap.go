@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/go-chi/chi/v5"
 	"main/internal/installation"
 )
 
@@ -26,23 +27,24 @@ func NewBootstrapAPIHandler(options BootstrapOptions) http.Handler {
 		logger:       logger,
 	}
 
-	mux := http.NewServeMux()
-	registerSharedRoutes(mux, api)
-	mux.HandleFunc("GET /api/auth/public-config", func(w http.ResponseWriter, _ *http.Request) {
+	r := chi.NewRouter()
+	r.Use(withErrorLogger(logger))
+	if options.LogAPIRequests {
+		r.Use(requestLogger(logger))
+	}
+
+	registerSharedRoutes(r, api)
+	r.Get("/api/auth/public-config", func(w http.ResponseWriter, _ *http.Request) {
 		// Same response type as the installed handler: registration cannot be enabled
 		// before an owner exists, so the bootstrap answer is a fixed false with the
 		// identical body shape.
 		writeSuccessJSON(w, http.StatusOK, publicAuthConfigResponse{RegistrationEnabled: false})
 	})
-	setupRequired := func(w http.ResponseWriter, r *http.Request) {
+	// Everything else under /api answers setup_required, matching the full app's
+	// contract for an uninitialized install.
+	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, CodeSetupRequired)
-	}
-	mux.HandleFunc("/api", setupRequired)
-	mux.HandleFunc("/api/", setupRequired)
+	})
 
-	handler := withErrorLogger(logger)(mux)
-	if options.LogAPIRequests {
-		handler = Chain(handler, requestLogger(logger))
-	}
-	return handler
+	return r
 }

@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/go-chi/chi/v5"
 	"main/internal/accountpolicies"
 	"main/internal/auth"
 	"main/internal/identity"
@@ -244,7 +245,7 @@ func parsePositiveIntQuery(r *http.Request, key string) int {
 }
 
 func parseInt64PathValue(w http.ResponseWriter, r *http.Request, key string) (int64, bool) {
-	raw := strings.TrimSpace(r.PathValue(key))
+	raw := strings.TrimSpace(chi.URLParam(r, key))
 	parsed, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || parsed <= 0 {
 		writeError(w, r, CodeInvalidID)

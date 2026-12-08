@@ -5,6 +5,8 @@ import (
 	"net"
 	"net/http"
 	"time"
+
+	"github.com/go-chi/chi/v5"
 )
 
 func requestLogger(logger *slog.Logger) Middleware {
@@ -16,9 +18,14 @@ func requestLogger(logger *slog.Logger) Middleware {
 
 			next.ServeHTTP(recorder, r)
 
-			route := r.Pattern
-			if route == "" {
-				route = r.URL.Path
+			// chi does not populate r.Pattern; the matched pattern lives in the route
+			// context and includes the leading path but not the method. Fall back to
+			// the raw path for unmatched routes (e.g. the bootstrap NotFound handler).
+			route := r.URL.Path
+			if routeCtx := chi.RouteContext(r.Context()); routeCtx != nil {
+				if pattern := routeCtx.RoutePattern(); pattern != "" {
+					route = r.Method + " " + pattern
+				}
 			}
 
 			requestLogger.InfoContext(
