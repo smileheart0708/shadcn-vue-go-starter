@@ -1,27 +1,67 @@
 package auth
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"math"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
+	"golang.org/x/sync/semaphore"
 )
 
 const (
-	MinPasswordLength    = 8
-	passwordSaltBytes    = 16
-	passwordHashBytes    = 32
-	passwordArgonTime    = 3
-	passwordArgonMemory  = 64 * 1024
-	passwordArgonThreads = 2
+	MinPasswordLength       = 8
+	passwordSaltBytes       = 16
+	passwordHashBytes       = 32
+	passwordMemoryBudgetKiB = 76 * 1024
+	passwordMaxWaiters      = 32
 )
+
+type passwordProfile struct {
+	memoryKiB uint32
+	passes    uint32
+	threads   uint8
+}
+
+// The first profile is used for new passwords. Keep every profile this service
+// has written: failed logins must do the same work across database versions.
+var passwordProfiles = [...]passwordProfile{
+	{memoryKiB: 19 * 1024, passes: 2, threads: 1},
+	{memoryKiB: 64 * 1024, passes: 3, threads: 2},
+}
+
+func (p passwordProfile) prefix() string {
+	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$", argon2.Version, p.memoryKiB, p.passes, p.threads)
+}
+
+var (
+	ErrPasswordHashBusy = errors.New("auth: password hashing queue is full")
+	passwordMemory      = semaphore.NewWeighted(passwordMemoryBudgetKiB)
+	passwordWaiters     = make(chan struct{}, passwordMaxWaiters)
+)
+
+func (p passwordProfile) derive(ctx context.Context, password string, salt []byte) ([]byte, error) {
+	select {
+	case passwordWaiters <- struct{}{}:
+	default:
+		return nil, ErrPasswordHashBusy
+	}
+	weight := int64(p.memoryKiB)
+	err := passwordMemory.Acquire(ctx, weight)
+	<-passwordWaiters
+	if err != nil {
+		return nil, err
+	}
+	// IDKey cannot be interrupted. Hold its working memory until it returns,
+	// even when the client disconnects; Go may retain the pages until a later GC.
+	defer passwordMemory.Release(weight)
+	return argon2.IDKey([]byte(password), salt, p.passes, p.memoryKiB, p.threads, passwordHashBytes), nil
+}
 
 // passwordTooShort is the single length rule for setting a password; every entry point
 // (setup, registration, administrative creation, change-password) must route here.
@@ -37,105 +77,74 @@ func passwordTooShort(password string) bool {
 	return utf8.RuneCountInString(strings.TrimSpace(password)) < MinPasswordLength
 }
 
-func HashPassword(password string) (string, error) {
+func HashPassword(ctx context.Context, password string) (string, error) {
 	salt := make([]byte, passwordSaltBytes)
 	if _, err := rand.Read(salt); err != nil {
 		return "", fmt.Errorf("auth: generate password salt: %w", err)
 	}
 
-	hash := argon2.IDKey([]byte(password), salt, passwordArgonTime, passwordArgonMemory, passwordArgonThreads, passwordHashBytes)
-	return fmt.Sprintf(
-		"$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
-		argon2.Version,
-		passwordArgonMemory,
-		passwordArgonTime,
-		passwordArgonThreads,
-		base64.RawStdEncoding.EncodeToString(salt),
-		base64.RawStdEncoding.EncodeToString(hash),
-	), nil
+	profile := passwordProfiles[0]
+	hash, err := profile.derive(ctx, password, salt)
+	if err != nil {
+		return "", err
+	}
+	return profile.prefix() + base64.RawStdEncoding.EncodeToString(salt) + "$" + base64.RawStdEncoding.EncodeToString(hash), nil
 }
 
-func VerifyPassword(password string, encodedHash string) (bool, error) {
-	params, salt, hash, err := parsePasswordHash(encodedHash)
+type passwordHash struct {
+	profile passwordProfile
+	salt    [passwordSaltBytes]byte
+	digest  [passwordHashBytes]byte
+}
+
+func parsePasswordHash(encoded string) (passwordHash, error) {
+	for _, profile := range passwordProfiles {
+		body, ok := strings.CutPrefix(encoded, profile.prefix())
+		if !ok {
+			continue
+		}
+		var hash passwordHash
+		saltLength := base64.RawStdEncoding.EncodedLen(len(hash.salt))
+		digestLength := base64.RawStdEncoding.EncodedLen(len(hash.digest))
+		if len(body) != saltLength+1+digestLength || body[saltLength] != '$' {
+			return passwordHash{}, errors.New("auth: invalid password hash field lengths")
+		}
+
+		saltBytes, saltErr := base64.RawStdEncoding.Decode(hash.salt[:], []byte(body[:saltLength]))
+		digestBytes, digestErr := base64.RawStdEncoding.Decode(hash.digest[:], []byte(body[saltLength+1:]))
+		if saltErr != nil || digestErr != nil || saltBytes != len(hash.salt) || digestBytes != len(hash.digest) {
+			return passwordHash{}, errors.New("auth: invalid base64 in password hash")
+		}
+		hash.profile = profile
+		return hash, nil
+	}
+	return passwordHash{}, errors.New("auth: unsupported password hash profile")
+}
+
+func (h *passwordHash) matchesProfile(ctx context.Context, password string, profile passwordProfile) (bool, error) {
+	digest, err := profile.derive(ctx, password, h.salt[:])
 	if err != nil {
 		return false, err
 	}
-	hashLength := len(hash)
-	if hashLength > math.MaxUint32 {
-		return false, errors.New("auth: password hash is too large")
-	}
-	hashLengthUint32 := uint32(hashLength)
-
-	comparison := argon2.IDKey([]byte(password), salt, params.time, params.memory, params.threads, hashLengthUint32)
-	return subtle.ConstantTimeCompare(hash, comparison) == 1, nil
+	return subtle.ConstantTimeCompare(digest, h.digest[:]) == 1 && profile == h.profile, nil
 }
 
-type passwordParams struct {
-	memory  uint32
-	time    uint32
-	threads uint8
+func (h *passwordHash) matchesLogin(ctx context.Context, password string) (bool, error) {
+	// Use the same order and memory reservations on every miss, including the
+	// zero-value hash for an unknown account. A successful match can return early.
+	for _, profile := range passwordProfiles {
+		matches, err := h.matchesProfile(ctx, password, profile)
+		if matches || err != nil {
+			return matches, err
+		}
+	}
+	return false, nil
 }
 
-func parsePasswordHash(encodedHash string) (passwordParams, []byte, []byte, error) {
-	parts := strings.Split(encodedHash, "$")
-	if len(parts) != 6 {
-		return passwordParams{}, nil, nil, errors.New("auth: invalid encoded password hash")
-	}
-	if parts[1] != "argon2id" {
-		return passwordParams{}, nil, nil, errors.New("auth: unsupported password hash algorithm")
-	}
-	if parts[2] != fmt.Sprintf("v=%d", argon2.Version) {
-		return passwordParams{}, nil, nil, errors.New("auth: unsupported password hash version")
-	}
-
-	params, err := parsePasswordParams(parts[3])
+func VerifyPassword(ctx context.Context, password string, encodedHash string) (bool, error) {
+	hash, err := parsePasswordHash(encodedHash)
 	if err != nil {
-		return passwordParams{}, nil, nil, err
+		return false, err
 	}
-
-	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
-	if err != nil {
-		return passwordParams{}, nil, nil, fmt.Errorf("auth: invalid password hash salt: %w", err)
-	}
-
-	hash, err := base64.RawStdEncoding.DecodeString(parts[5])
-	if err != nil {
-		return passwordParams{}, nil, nil, fmt.Errorf("auth: invalid password hash value: %w", err)
-	}
-
-	return params, salt, hash, nil
-}
-
-func parsePasswordParams(raw string) (passwordParams, error) {
-	var params passwordParams
-	for part := range strings.SplitSeq(raw, ",") {
-		key, value, ok := strings.Cut(part, "=")
-		if !ok {
-			return passwordParams{}, errors.New("auth: invalid password hash parameters")
-		}
-
-		parsed, err := strconv.ParseUint(value, 10, 32)
-		if err != nil {
-			return passwordParams{}, fmt.Errorf("auth: invalid password hash parameter %s: %w", key, err)
-		}
-
-		switch key {
-		case "m":
-			params.memory = uint32(parsed)
-		case "t":
-			params.time = uint32(parsed)
-		case "p":
-			if parsed > math.MaxUint8 {
-				return passwordParams{}, errors.New("auth: invalid password hash threads value")
-			}
-			params.threads = uint8(parsed)
-		default:
-			return passwordParams{}, errors.New("auth: unsupported password hash parameter")
-		}
-	}
-
-	if params.memory == 0 || params.time == 0 || params.threads == 0 {
-		return passwordParams{}, errors.New("auth: incomplete password hash parameters")
-	}
-	return params, nil
+	return hash.matchesProfile(ctx, password, hash.profile)
 }

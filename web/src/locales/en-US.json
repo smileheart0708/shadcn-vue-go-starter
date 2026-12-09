@@ -91,6 +91,8 @@
     "invalid_token": "Session expired. Sign in again",
     "unauthorized": "Sign in to continue",
     "forbidden": "No access to this resource",
+    "rate_limited": "Too many attempts. Try again later",
+    "auth_busy": "Authentication is busy. Try again shortly",
     "account_disabled": "This account is disabled",
     "registration_disabled": "Registration is closed",
     "account_delete_forbidden": "This account can't delete itself",

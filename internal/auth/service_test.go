@@ -162,7 +162,7 @@ func TestCreateManagedUserCreatesPlainUserWithHashedPassword(t *testing.T) {
 	if repository.params.PasswordHash == "" || repository.params.PasswordHash == password {
 		t.Fatal("expected a password hash, not the plaintext password")
 	}
-	matches, err := VerifyPassword(password, repository.params.PasswordHash)
+	matches, err := VerifyPassword(t.Context(), password, repository.params.PasswordHash)
 	if err != nil {
 		t.Fatalf("VerifyPassword() error = %v", err)
 	}

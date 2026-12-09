@@ -26,6 +26,8 @@ const (
 	CodeInvalidToken               ErrorCode = "invalid_token"
 	CodeUnauthorized               ErrorCode = "unauthorized"
 	CodeForbidden                  ErrorCode = "forbidden"
+	CodeRateLimited                ErrorCode = "rate_limited"
+	CodeAuthBusy                   ErrorCode = "auth_busy"
 	CodeAccountDisabled            ErrorCode = "account_disabled"
 	CodeRegistrationDisabled       ErrorCode = "registration_disabled"
 	CodeAccountDeleteForbidden     ErrorCode = "account_delete_forbidden"
@@ -73,6 +75,8 @@ var errorDefinitions = map[ErrorCode]errorDefinition{
 	CodeInvalidToken:               {status: http.StatusUnauthorized, message: "Session is invalid or expired."},
 	CodeUnauthorized:               {status: http.StatusUnauthorized, message: "Authentication is required."},
 	CodeForbidden:                  {status: http.StatusForbidden, message: "You do not have permission to access this resource."},
+	CodeRateLimited:                {status: http.StatusTooManyRequests, message: "Too many attempts. Try again later."},
+	CodeAuthBusy:                   {status: http.StatusServiceUnavailable, message: "Authentication is busy. Try again shortly."},
 	CodeAccountDisabled:            {status: http.StatusForbidden, message: "This account is disabled."},
 	CodeRegistrationDisabled:       {status: http.StatusForbidden, message: "Registration is currently disabled."},
 	CodeAccountDeleteForbidden:     {status: http.StatusForbidden, message: "This account cannot delete itself."},
@@ -121,6 +125,7 @@ var domainErrorMappings = []errorMapping{
 	{identity.ErrEmailTaken, CodeEmailTaken},
 	{identity.ErrUserNotFound, CodeUserNotFound},
 	{auth.ErrPasswordTooShort, CodePasswordTooShort},
+	{auth.ErrPasswordHashBusy, CodeAuthBusy},
 	{auth.ErrCurrentPasswordInvalid, CodeCurrentPasswordInvalid},
 	{auth.ErrInvalidCredentials, CodeInvalidCredentials},
 	{auth.ErrAccountDisabled, CodeAccountDisabled},

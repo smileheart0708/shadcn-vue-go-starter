@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"main/internal/auth"
 	"main/internal/identity"
 )
 
@@ -82,6 +83,18 @@ func TestWriteErrorFallsBackToInternalError(t *testing.T) {
 	if payload.Error.Code != string(CodeInternalError) {
 		t.Fatalf("expected code %q, got %q", CodeInternalError, payload.Error.Code)
 	}
+}
+
+func TestPasswordHashOverloadReturns503(t *testing.T) {
+	t.Parallel()
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/auth/login", nil)
+	writeDomainError(rec, req, fmt.Errorf("auth: verify password: %w", auth.ErrPasswordHashBusy))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for an exhausted hash queue, got %d", rec.Code)
+	}
+	decodeErrorCode(t, rec.Body.Bytes(), string(CodeAuthBusy))
 }
 
 // TestDomainErrorMappingsAreRegistered keeps the mapping table honest: a typo in a code

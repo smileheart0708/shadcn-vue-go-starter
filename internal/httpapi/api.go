@@ -27,6 +27,7 @@ type API struct {
 	avatars       *avatar.Store
 	logger        *slog.Logger
 	logStream     *logging.Stream
+	authLimiter   *authRateLimiter
 }
 
 type viewerIdentityResponse struct {

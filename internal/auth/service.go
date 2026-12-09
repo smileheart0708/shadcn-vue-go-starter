@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -15,24 +14,6 @@ import (
 	"main/internal/authorization"
 	"main/internal/identity"
 )
-
-// dummyPasswordHash gives the "unknown account" branch of Login the same argon2id cost as a
-// real verify.
-//
-// Without it a miss returned in microseconds while a hit spent ~100ms (64 MiB, t=3), and the
-// response body and status code are identical by design — so response time alone told an
-// attacker whether an identifier exists. Computed lazily from the live parameters instead of
-// hardcoded: a literal hash would silently stop matching `passwordArgon*` if those change,
-// and the whole point is to spend the same work.
-var dummyPasswordHash = sync.OnceValue(func() string {
-	hash, err := HashPassword("not-a-real-account-password")
-	if err != nil {
-		// HashPassword only fails when the CSPRNG is broken, and then no login can succeed
-		// either. Returning "" makes VerifyPassword fail closed instead of skipping the work.
-		return ""
-	}
-	return hash
-})
 
 const (
 	defaultAccessTTL      = 10 * time.Minute
@@ -224,20 +205,17 @@ func (s *Service) BuildViewer(ctx context.Context, userID int64) (Viewer, error)
 
 func (s *Service) Login(ctx context.Context, identifier string, password string, ip string, userAgent string) (SessionResult, error) {
 	record, err := s.identities.GetAuthRecordByIdentifier(ctx, identifier)
-	if errors.Is(err, identity.ErrUserNotFound) {
-		// Burn the same argon2id work a real account would before answering. This branch is
-		// also reached for a blank identifier, which GetAuthRecordByIdentifier short-circuits,
-		// so the enumeration oracle is closed for that path too.
-		if _, verifyErr := VerifyPassword(password, dummyPasswordHash()); verifyErr != nil {
-			return SessionResult{}, fmt.Errorf("auth: verify dummy password: %w", verifyErr)
+	var hash passwordHash
+	if err == nil {
+		hash, err = parsePasswordHash(record.PasswordHash)
+		if err != nil {
+			return SessionResult{}, err
 		}
-		return SessionResult{}, ErrInvalidCredentials
-	}
-	if err != nil {
+	} else if !errors.Is(err, identity.ErrUserNotFound) {
 		return SessionResult{}, err
 	}
 
-	passwordMatches, err := VerifyPassword(password, record.PasswordHash)
+	passwordMatches, err := hash.matchesLogin(ctx, password)
 	if err != nil {
 		return SessionResult{}, fmt.Errorf("auth: verify password: %w", err)
 	}
@@ -289,7 +267,7 @@ func (s *Service) Register(ctx context.Context, params RegisterParams, ip string
 		return SessionResult{}, validationErr
 	}
 
-	passwordHash, err := HashPassword(params.Password)
+	passwordHash, err := HashPassword(ctx, params.Password)
 	if err != nil {
 		return SessionResult{}, err
 	}
@@ -327,7 +305,7 @@ func (s *Service) CreateManagedUser(ctx context.Context, params CreateManagedUse
 		return identity.User{}, validationErr
 	}
 
-	passwordHash, err := HashPassword(params.Password)
+	passwordHash, err := HashPassword(ctx, params.Password)
 	if err != nil {
 		return identity.User{}, err
 	}
@@ -486,7 +464,7 @@ func (s *Service) ChangePassword(ctx context.Context, actor Actor, currentPasswo
 		return err
 	}
 
-	passwordMatches, err := VerifyPassword(currentPassword, record.PasswordHash)
+	passwordMatches, err := VerifyPassword(ctx, currentPassword, record.PasswordHash)
 	if err != nil {
 		return fmt.Errorf("auth: verify current password: %w", err)
 	}
@@ -494,7 +472,7 @@ func (s *Service) ChangePassword(ctx context.Context, actor Actor, currentPasswo
 		return ErrCurrentPasswordInvalid
 	}
 
-	passwordHash, err := HashPassword(newPassword)
+	passwordHash, err := HashPassword(ctx, newPassword)
 	if err != nil {
 		return err
 	}

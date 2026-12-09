@@ -85,7 +85,7 @@ func (s *Service) Complete(ctx context.Context, input CompleteSetupInput) (ident
 		return identity.User{}, err
 	}
 
-	passwordHash, err := auth.HashPassword(password)
+	passwordHash, err := auth.HashPassword(ctx, password)
 	if err != nil {
 		return identity.User{}, fmt.Errorf("setup: hash owner password: %w", err)
 	}

@@ -45,6 +45,7 @@ func NewAPIHandlerWithOptions(options HandlerOptions) http.Handler {
 		avatars:       options.Avatars,
 		logger:        logger,
 		logStream:     options.LogStream,
+		authLimiter:   newAuthRateLimiter(),
 	}
 
 	return newAPIRouter(apiService, logger, options.LogAPIRequests)

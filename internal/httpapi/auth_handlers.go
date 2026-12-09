@@ -125,13 +125,17 @@ func (api *API) publicAuthConfigHandler(w http.ResponseWriter, r *http.Request) 
 }
 
 func (api *API) loginHandler(w http.ResponseWriter, r *http.Request) {
+	ip, userAgent := requestMetadata(r)
+	if !api.allowAuthAttempt(w, r, "login:"+ip, loginAttemptsPerWindow) {
+		return
+	}
+
 	var payload loginRequest
 	if err := decodeJSON(r.Context(), w, r, &payload); err != nil {
 		writeError(w, r, CodeInvalidRequest, err)
 		return
 	}
 
-	ip, userAgent := requestMetadata(r)
 	result, err := api.auth.Login(r.Context(), payload.Identifier, payload.Password, ip, userAgent)
 	if err != nil {
 		writeDomainError(w, r, err)
@@ -143,12 +147,16 @@ func (api *API) loginHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) registerHandler(w http.ResponseWriter, r *http.Request) {
+	ip, userAgent := requestMetadata(r)
+	if !api.allowAuthAttempt(w, r, "register:"+ip, registerAttemptsPerWindow) {
+		return
+	}
+
 	var payload registerRequest
 	if err := decodeJSON(r.Context(), w, r, &payload); err != nil {
 		writeError(w, r, CodeInvalidRequest, err)
 		return
 	}
-	ip, userAgent := requestMetadata(r)
 	result, err := api.auth.Register(r.Context(), auth.RegisterParams{
 		Username: payload.Username,
 		Email:    payload.Email,
