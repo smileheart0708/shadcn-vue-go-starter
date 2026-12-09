@@ -62,18 +62,20 @@ type credentialRow struct {
 type sessionRow struct {
 	bun.BaseModel `bun:"table:auth_sessions"`
 
-	ID               string  `bun:"id,pk"`
-	UserID           int64   `bun:"user_id,notnull"`
-	RefreshTokenHash string  `bun:"refresh_token_hash,notnull"`
-	CreatedAt        int64   `bun:"created_at,notnull"`
-	LastUsedAt       int64   `bun:"last_used_at,notnull"`
-	LastRotatedAt    *int64  `bun:"last_rotated_at"`
-	ExpiresAt        int64   `bun:"expires_at,notnull"`
-	IdleExpiresAt    int64   `bun:"idle_expires_at,notnull"`
-	RevokedAt        *int64  `bun:"revoked_at"`
-	RevokeReason     *string `bun:"revoke_reason"`
-	IP               *string `bun:"ip"`
-	UserAgent        *string `bun:"user_agent"`
+	ID                  string  `bun:"id,pk"`
+	UserID              int64   `bun:"user_id,notnull"`
+	RefreshTokenHash    string  `bun:"refresh_token_hash,notnull"`
+	PrevTokenHash       *string `bun:"prev_token_hash"`
+	PrevTokenValidUntil *int64  `bun:"prev_token_valid_until"`
+	CreatedAt           int64   `bun:"created_at,notnull"`
+	LastUsedAt          int64   `bun:"last_used_at,notnull"`
+	LastRotatedAt       *int64  `bun:"last_rotated_at"`
+	ExpiresAt           int64   `bun:"expires_at,notnull"`
+	IdleExpiresAt       int64   `bun:"idle_expires_at,notnull"`
+	RevokedAt           *int64  `bun:"revoked_at"`
+	RevokeReason        *string `bun:"revoke_reason"`
+	IP                  *string `bun:"ip"`
+	UserAgent           *string `bun:"user_agent"`
 }
 
 type installStateRow struct {
@@ -148,35 +150,39 @@ func (r authRecordRow) toDomain() identity.AuthRecord {
 
 func sessionFromDomain(session auth.Session) *sessionRow {
 	return &sessionRow{
-		ID:               session.ID,
-		UserID:           session.UserID,
-		RefreshTokenHash: session.RefreshTokenHash,
-		CreatedAt:        unixSeconds(session.CreatedAt),
-		LastUsedAt:       unixSeconds(session.LastUsedAt),
-		LastRotatedAt:    unixTimeToPtr(session.LastRotatedAt),
-		ExpiresAt:        unixSeconds(session.ExpiresAt),
-		IdleExpiresAt:    unixSeconds(session.IdleExpiresAt),
-		RevokedAt:        unixTimeToPtr(session.RevokedAt),
-		RevokeReason:     session.RevokeReason,
-		IP:               session.IP,
-		UserAgent:        session.UserAgent,
+		ID:                  session.ID,
+		UserID:              session.UserID,
+		RefreshTokenHash:    session.RefreshTokenHash,
+		PrevTokenHash:       session.PrevTokenHash,
+		PrevTokenValidUntil: unixTimeToPtr(session.PrevTokenValidUntil),
+		CreatedAt:           unixSeconds(session.CreatedAt),
+		LastUsedAt:          unixSeconds(session.LastUsedAt),
+		LastRotatedAt:       unixTimeToPtr(session.LastRotatedAt),
+		ExpiresAt:           unixSeconds(session.ExpiresAt),
+		IdleExpiresAt:       unixSeconds(session.IdleExpiresAt),
+		RevokedAt:           unixTimeToPtr(session.RevokedAt),
+		RevokeReason:        session.RevokeReason,
+		IP:                  session.IP,
+		UserAgent:           session.UserAgent,
 	}
 }
 
 func (r sessionRow) toDomain() auth.Session {
 	return auth.Session{
-		ID:               r.ID,
-		UserID:           r.UserID,
-		RefreshTokenHash: r.RefreshTokenHash,
-		CreatedAt:        unixTime(r.CreatedAt),
-		LastUsedAt:       unixTime(r.LastUsedAt),
-		LastRotatedAt:    unixTimePtr(r.LastRotatedAt),
-		ExpiresAt:        unixTime(r.ExpiresAt),
-		IdleExpiresAt:    unixTime(r.IdleExpiresAt),
-		RevokedAt:        unixTimePtr(r.RevokedAt),
-		RevokeReason:     r.RevokeReason,
-		IP:               r.IP,
-		UserAgent:        r.UserAgent,
+		ID:                  r.ID,
+		UserID:              r.UserID,
+		RefreshTokenHash:    r.RefreshTokenHash,
+		PrevTokenHash:       r.PrevTokenHash,
+		PrevTokenValidUntil: unixTimePtr(r.PrevTokenValidUntil),
+		CreatedAt:           unixTime(r.CreatedAt),
+		LastUsedAt:          unixTime(r.LastUsedAt),
+		LastRotatedAt:       unixTimePtr(r.LastRotatedAt),
+		ExpiresAt:           unixTime(r.ExpiresAt),
+		IdleExpiresAt:       unixTime(r.IdleExpiresAt),
+		RevokedAt:           unixTimePtr(r.RevokedAt),
+		RevokeReason:        r.RevokeReason,
+		IP:                  r.IP,
+		UserAgent:           r.UserAgent,
 	}
 }
 

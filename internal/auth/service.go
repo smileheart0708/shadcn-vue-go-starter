@@ -38,6 +38,10 @@ const (
 	defaultAccessTTL      = 10 * time.Minute
 	defaultRefreshIdleTTL = 7 * 24 * time.Hour
 	defaultRefreshAbsTTL  = 30 * 24 * time.Hour
+	// defaultRefreshReuseGrace is how long a just-rotated refresh token stays acceptable.
+	// It absorbs duplicate refreshes (two tabs, a lost response retried, a browser without
+	// Web Locks) without weakening reuse detection beyond one generation.
+	defaultRefreshReuseGrace = 30 * time.Second
 )
 
 var (
@@ -75,6 +79,9 @@ type Options struct {
 	RefreshIdleTTL     time.Duration
 	RefreshAbsoluteTTL time.Duration
 	RefreshCookieName  string
+	// RefreshReuseGrace bounds the previous-generation acceptance window; zero uses the
+	// default.
+	RefreshReuseGrace time.Duration
 }
 
 type Service struct {
@@ -83,6 +90,7 @@ type Service struct {
 	refreshIdleTTL     time.Duration
 	refreshAbsoluteTTL time.Duration
 	refreshCookieName  string
+	refreshReuseGrace  time.Duration
 	sessions           SessionRepository
 	identities         *identity.Service
 	authorization      *authorization.Service
@@ -129,15 +137,20 @@ type Session struct {
 	ID               string
 	UserID           int64
 	RefreshTokenHash string
-	CreatedAt        time.Time
-	LastUsedAt       time.Time
-	LastRotatedAt    *time.Time
-	ExpiresAt        time.Time
-	IdleExpiresAt    time.Time
-	RevokedAt        *time.Time
-	RevokeReason     *string
-	IP               *string
-	UserAgent        *string
+	// PrevTokenHash and PrevTokenValidUntil describe the refresh token consumed by the
+	// most recent rotation. They stay acceptable until PrevTokenValidUntil so a duplicate
+	// refresh does not revoke the session; see Refresh.
+	PrevTokenHash       *string
+	PrevTokenValidUntil *time.Time
+	CreatedAt           time.Time
+	LastUsedAt          time.Time
+	LastRotatedAt       *time.Time
+	ExpiresAt           time.Time
+	IdleExpiresAt       time.Time
+	RevokedAt           *time.Time
+	RevokeReason        *string
+	IP                  *string
+	UserAgent           *string
 }
 
 // SessionRepository is the persistence seam for refresh-token state. Its
@@ -145,7 +158,7 @@ type Session struct {
 type SessionRepository interface {
 	CreateSession(ctx context.Context, session Session) error
 	GetSession(ctx context.Context, sessionID string) (Session, error)
-	RotateSession(ctx context.Context, sessionID string, expectedHash string, nextHash string, lastUsedAt time.Time, idleExpiresAt time.Time) (bool, error)
+	RotateSession(ctx context.Context, sessionID string, expectedHash string, nextHash string, lastUsedAt time.Time, idleExpiresAt time.Time, reuseGrace time.Duration) (bool, error)
 	RevokeSession(ctx context.Context, sessionID string, reason string, revokedAt time.Time) error
 	UpdatePasswordAndRevokeSessions(ctx context.Context, userID int64, passwordHash string, changedAt time.Time) error
 }
@@ -160,6 +173,9 @@ func NewService(options Options, sessions SessionRepository, identities *identit
 	if options.RefreshAbsoluteTTL <= 0 {
 		options.RefreshAbsoluteTTL = defaultRefreshAbsTTL
 	}
+	if options.RefreshReuseGrace <= 0 {
+		options.RefreshReuseGrace = defaultRefreshReuseGrace
+	}
 
 	return &Service{
 		secret:             options.Secret,
@@ -167,6 +183,7 @@ func NewService(options Options, sessions SessionRepository, identities *identit
 		refreshIdleTTL:     options.RefreshIdleTTL,
 		refreshAbsoluteTTL: options.RefreshAbsoluteTTL,
 		refreshCookieName:  ResolveRefreshCookieName(options),
+		refreshReuseGrace:  options.RefreshReuseGrace,
 		sessions:           sessions,
 		identities:         identities,
 		authorization:      authorizationService,
@@ -337,14 +354,6 @@ func (s *Service) Refresh(ctx context.Context, rawToken string) (SessionResult, 
 		return SessionResult{}, err
 	}
 
-	expectedHash := hashRefreshToken(rawToken)
-	if subtle.ConstantTimeCompare([]byte(session.RefreshTokenHash), []byte(expectedHash)) != 1 {
-		if revokeErr := s.revokeSessionByID(ctx, session.ID, "token_reuse_detected"); revokeErr != nil {
-			return SessionResult{}, revokeErr
-		}
-		return SessionResult{}, ErrTokenReuseDetected
-	}
-
 	now := time.Now().UTC()
 	switch {
 	case session.RevokedAt != nil:
@@ -359,6 +368,23 @@ func (s *Service) Refresh(ctx context.Context, rawToken string) (SessionResult, 
 			return SessionResult{}, revokeErr
 		}
 		return SessionResult{}, ErrRefreshTokenExpired
+	}
+
+	expectedHash := hashRefreshToken(rawToken)
+	matchesCurrent := constantTimeHashEqual(session.RefreshTokenHash, expectedHash)
+	matchesPrevious := session.PrevTokenHash != nil && session.PrevTokenValidUntil != nil &&
+		!now.After(*session.PrevTokenValidUntil) && constantTimeHashEqual(*session.PrevTokenHash, expectedHash)
+	if !matchesCurrent && !matchesPrevious {
+		// Only a previous token whose grace has elapsed is genuine reuse and revokes the
+		// session. Any other unknown token answers 401 without revoking: the session id is
+		// the access token's sid claim, so a bare id must not let a holder end the session.
+		if session.PrevTokenHash != nil && constantTimeHashEqual(*session.PrevTokenHash, expectedHash) {
+			if revokeErr := s.revokeSessionByID(ctx, session.ID, "token_reuse_detected"); revokeErr != nil {
+				return SessionResult{}, revokeErr
+			}
+			return SessionResult{}, ErrTokenReuseDetected
+		}
+		return SessionResult{}, ErrInvalidRefreshToken
 	}
 
 	user, err := s.identities.GetUserByID(ctx, session.UserID)
@@ -378,12 +404,12 @@ func (s *Service) Refresh(ctx context.Context, rawToken string) (SessionResult, 
 		return SessionResult{}, ErrAccountDisabled
 	}
 
-	// Built before rotation on purpose. rotateSession is the commit point: once it lands the
-	// old refresh token is dead, so anything that fails afterwards leaves the client holding a
-	// token the server has already replaced. The next refresh then fails the constant-time
-	// hash compare, reports token reuse, and revokes the session — a transient policy read
-	// error becomes a forced logout. Everything below this line is local computation, which is
-	// why it must all happen before the commit.
+	// Built before rotation on purpose. rotateSession is the commit point: after it lands the
+	// old refresh token survives only as the previous generation inside its grace window, and
+	// once that window passes a replay is read as token reuse and revokes the session. A
+	// fallible step run after the commit would therefore turn a transient error into a forced
+	// logout, so the policy read has to happen first. The only step left after the commit is
+	// issuing the access token, which revokes explicitly on failure.
 	viewerAuthorization, err := s.buildViewerAuthorization(ctx, user.Role)
 	if err != nil {
 		return SessionResult{}, err
@@ -402,10 +428,10 @@ func (s *Service) Refresh(ctx context.Context, rawToken string) (SessionResult, 
 		return SessionResult{}, err
 	}
 	if !rotated {
-		if revokeErr := s.revokeSessionByID(ctx, session.ID, "token_reuse_detected"); revokeErr != nil {
-			return SessionResult{}, revokeErr
-		}
-		return SessionResult{}, ErrTokenReuseDetected
+		// A concurrent writer moved the session past this token between our read and the
+		// conditional update. That is a lost benign race, not proven reuse, so answer 401
+		// without revoking.
+		return SessionResult{}, ErrInvalidRefreshToken
 	}
 
 	accessToken, expiresAt, err := s.issueAccessToken(user, session.ID)
@@ -430,15 +456,24 @@ func (s *Service) Logout(ctx context.Context, rawToken string) error {
 		return err
 	}
 
-	_, err = s.getSessionByID(ctx, sessionID)
-	if err != nil && !errors.Is(err, ErrSessionNotFound) {
+	session, err := s.getSessionByID(ctx, sessionID)
+	if errors.Is(err, ErrSessionNotFound) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
 
-	if revokeErr := s.revokeSessionByID(ctx, sessionID, "logout"); revokeErr != nil {
-		return revokeErr
+	expectedHash := hashRefreshToken(rawToken)
+	matchesToken := constantTimeHashEqual(session.RefreshTokenHash, expectedHash) ||
+		(session.PrevTokenHash != nil && constantTimeHashEqual(*session.PrevTokenHash, expectedHash))
+	if !matchesToken {
+		// The cookie does not authenticate this session (wrong secret or a bare session
+		// id). Do not revoke: only a real token holder may end the session.
+		return nil
 	}
-	return nil
+
+	return s.revokeSessionByID(ctx, sessionID, "logout")
 }
 
 func (s *Service) ChangePassword(ctx context.Context, actor Actor, currentPassword string, newPassword string) error {
@@ -664,7 +699,7 @@ func (s *Service) rotateSession(ctx context.Context, sessionID string, expectedH
 	if err != nil {
 		return false, err
 	}
-	rotated, err := sessions.RotateSession(ctx, sessionID, expectedHash, nextHash, now, idleExpiresAt)
+	rotated, err := sessions.RotateSession(ctx, sessionID, expectedHash, nextHash, now, idleExpiresAt, s.refreshReuseGrace)
 	if err != nil {
 		return false, fmt.Errorf("auth: rotate refresh session: %w", err)
 	}
@@ -694,6 +729,11 @@ func (s *Service) revokeSessionAfterAccessTokenIssueFailure(ctx context.Context,
 		return errors.Join(issueErr, fmt.Errorf("auth: revoke session after access token issue failure: %w", revokeErr))
 	}
 	return issueErr
+}
+
+// constantTimeHashEqual compares two token hashes without leaking their equality timing.
+func constantTimeHashEqual(stored string, presented string) bool {
+	return subtle.ConstantTimeCompare([]byte(stored), []byte(presented)) == 1
 }
 
 func stringPointerOrNil(value string) *string {

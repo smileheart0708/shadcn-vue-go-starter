@@ -189,7 +189,7 @@ func TestListUsersFiltersPagesAndReportsLastActivity(t *testing.T) {
 	}
 }
 
-func TestRotateSessionRequiresMatchingHashAndActiveSession(t *testing.T) {
+func TestRotateSessionEnforcesHashAndReuseGrace(t *testing.T) {
 	t.Parallel()
 
 	repository := newTestStore(t)
@@ -204,6 +204,7 @@ func TestRotateSessionRequiresMatchingHashAndActiveSession(t *testing.T) {
 		t.Fatalf("CreateUser() error = %v", err)
 	}
 	now := time.Now().UTC()
+	grace := time.Minute
 	if err := repository.CreateSession(ctx, auth.Session{
 		ID:               "session",
 		UserID:           user.ID,
@@ -218,33 +219,93 @@ func TestRotateSessionRequiresMatchingHashAndActiveSession(t *testing.T) {
 		t.Fatalf("CreateSession() error = %v", err)
 	}
 
-	rotated, err := repository.RotateSession(ctx, "session", "first-hash", "second-hash", now, now.Add(time.Hour))
+	rotated, err := repository.RotateSession(ctx, "session", "first-hash", "second-hash", now, now.Add(time.Hour), grace)
 	if err != nil || !rotated {
 		t.Fatalf("RotateSession() = (%v, %v), want (true, nil)", rotated, err)
 	}
 
-	replayed, err := repository.RotateSession(ctx, "session", "first-hash", "third-hash", now, now.Add(time.Hour))
-	if err != nil || replayed {
-		t.Fatalf("RotateSession(replayed) = (%v, %v), want (false, nil)", replayed, err)
+	// The consumed token stays acceptable within the grace window, so a duplicate refresh
+	// rotates again instead of failing.
+	retried, err := repository.RotateSession(ctx, "session", "first-hash", "third-hash", now.Add(time.Second), now.Add(time.Hour), grace)
+	if err != nil || !retried {
+		t.Fatalf("RotateSession(within grace) = (%v, %v), want (true, nil)", retried, err)
 	}
 
 	session, err := repository.GetSession(ctx, "session")
 	if err != nil {
 		t.Fatalf("GetSession() error = %v", err)
 	}
-	if session.RefreshTokenHash != "second-hash" {
-		t.Fatalf("stored hash = %q, want second-hash", session.RefreshTokenHash)
+	if session.RefreshTokenHash != "third-hash" {
+		t.Fatalf("stored hash = %q, want third-hash", session.RefreshTokenHash)
 	}
 	if session.IP == nil || *session.IP != "127.0.0.1" || session.UserAgent == nil || *session.UserAgent != "test-agent" {
 		t.Fatalf("session metadata = %+v, want the stored client details", session)
 	}
 
+	// Once the window elapses the consumed token is rejected.
+	stale, err := repository.RotateSession(ctx, "session", "first-hash", "fourth-hash", now.Add(time.Second).Add(grace).Add(time.Second), now.Add(time.Hour), grace)
+	if err != nil || stale {
+		t.Fatalf("RotateSession(past grace) = (%v, %v), want (false, nil)", stale, err)
+	}
+
+	// A token that matches neither the current nor a live previous generation is rejected.
+	unknown, err := repository.RotateSession(ctx, "session", "unknown-hash", "fifth-hash", now, now.Add(time.Hour), grace)
+	if err != nil || unknown {
+		t.Fatalf("RotateSession(unknown) = (%v, %v), want (false, nil)", unknown, err)
+	}
+
 	if err := repository.RevokeSession(ctx, "session", "logout", now); err != nil {
 		t.Fatalf("RevokeSession() error = %v", err)
 	}
-	revoked, err := repository.RotateSession(ctx, "session", "second-hash", "fourth-hash", now, now.Add(time.Hour))
+	revoked, err := repository.RotateSession(ctx, "session", "third-hash", "sixth-hash", now, now.Add(time.Hour), grace)
 	if err != nil || revoked {
 		t.Fatalf("RotateSession(revoked) = (%v, %v), want (false, nil)", revoked, err)
+	}
+}
+
+// A replay inside the grace window must not move the deadline. If it did, a stolen previous
+// token could be replayed forever and reuse would never be detected; the window is anchored
+// to the real rotation, so a replay past that deadline is rejected.
+func TestRotateSessionReplayDoesNotExtendReuseGrace(t *testing.T) {
+	t.Parallel()
+
+	repository := newTestStore(t)
+	ctx := context.Background()
+
+	user, err := repository.CreateUser(ctx, identity.CreateUserParams{
+		Username:     "replayer",
+		PasswordHash: "hash",
+		Role:         identity.RoleUser,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser() error = %v", err)
+	}
+	now := time.Now().UTC()
+	grace := time.Minute
+	if err := repository.CreateSession(ctx, auth.Session{
+		ID:               "session",
+		UserID:           user.ID,
+		RefreshTokenHash: "first-hash",
+		CreatedAt:        now,
+		LastUsedAt:       now,
+		ExpiresAt:        now.Add(time.Hour),
+		IdleExpiresAt:    now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("CreateSession() error = %v", err)
+	}
+
+	if rotated, err := repository.RotateSession(ctx, "session", "first-hash", "second-hash", now, now.Add(time.Hour), grace); err != nil || !rotated {
+		t.Fatalf("RotateSession() = (%v, %v), want (true, nil)", rotated, err)
+	}
+	// Replay the consumed token inside the window; it still rotates.
+	if replayed, err := repository.RotateSession(ctx, "session", "first-hash", "third-hash", now.Add(50*time.Second), now.Add(time.Hour), grace); err != nil || !replayed {
+		t.Fatalf("RotateSession(replay within grace) = (%v, %v), want (true, nil)", replayed, err)
+	}
+	// The replay must not have pushed the deadline to now+50s+grace; past the original
+	// now+grace the consumed token is rejected.
+	stale, err := repository.RotateSession(ctx, "session", "first-hash", "fourth-hash", now.Add(grace).Add(time.Second), now.Add(time.Hour), grace)
+	if err != nil || stale {
+		t.Fatalf("RotateSession(after original grace) = (%v, %v), want (false, nil)", stale, err)
 	}
 }
 

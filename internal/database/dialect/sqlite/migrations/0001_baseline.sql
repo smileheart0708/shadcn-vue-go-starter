@@ -44,6 +44,10 @@ CREATE TABLE auth_sessions (
     id TEXT PRIMARY KEY,
     user_id INTEGER NOT NULL,
     refresh_token_hash TEXT NOT NULL,
+    -- Previous refresh-token hash, kept for a short grace window so a concurrent or
+    -- retried rotation is not mistaken for reuse. See internal/auth/service.go Refresh.
+    prev_token_hash TEXT,
+    prev_token_valid_until INTEGER,
     created_at INTEGER NOT NULL,
     last_used_at INTEGER NOT NULL,
     last_rotated_at INTEGER,

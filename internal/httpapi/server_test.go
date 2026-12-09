@@ -337,14 +337,19 @@ func TestPublicRegistrationToggleControlsRegisterRefreshReplayAndLogoutFlow(t *t
 		t.Fatal("expected rotated refresh cookie")
 	}
 
+	// Within the reuse-grace window a replayed previous token is a benign duplicate refresh
+	// (two tabs, a retried request whose response was lost), not reuse, so it must not log
+	// the user out.
 	replayReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/auth/refresh", nil)
 	replayReq.AddCookie(memberCookie)
 	replayRec := httptest.NewRecorder()
 	ctx.handler.ServeHTTP(replayRec, replayReq)
-	if replayRec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected status %d, got %d", http.StatusUnauthorized, replayRec.Code)
+	if replayRec.Code != http.StatusOK {
+		t.Fatalf("expected status %d for in-grace replay, got %d: %s", http.StatusOK, replayRec.Code, replayRec.Body.String())
 	}
-	decodeErrorCode(t, replayRec.Body.Bytes(), string(CodeInvalidToken))
+	if findCookie(replayRec.Result().Cookies(), ctx.authServiceCookieName()) == nil {
+		t.Fatal("expected a rotated refresh cookie on in-grace replay")
+	}
 
 	latestSessionCookie := loginUser(t, ctx)
 	logoutReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/auth/logout", nil)
@@ -377,6 +382,40 @@ func TestLogoutIgnoresInvalidRefreshTokenCookie(t *testing.T) {
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected status %d, got %d: %s", http.StatusOK, rec.Code, rec.Body.String())
+	}
+}
+
+// The refresh handler verifies the token's secret, so a cookie carrying a real session id
+// but the wrong secret must not be able to end the session (the id is the access token's
+// sid claim).
+func TestLogoutRequiresMatchingRefreshSecret(t *testing.T) {
+	t.Parallel()
+
+	ctx := newTestContext(t)
+	_, validCookie := performSetup(t, ctx)
+	if validCookie == nil {
+		t.Fatal("expected refresh cookie after setup")
+	}
+	sessionID, _, found := strings.Cut(validCookie.Value, ".")
+	if !found || sessionID == "" {
+		t.Fatalf("unexpected refresh token shape %q", validCookie.Value)
+	}
+
+	forged := &http.Cookie{Name: ctx.authServiceCookieName(), Value: sessionID + ".wrong-secret"} //nolint:gosec // 请求侧伪造 cookie，Secure/HttpOnly/SameSite 只约束响应里的 Set-Cookie
+	forgedReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/auth/logout", nil)
+	forgedReq.AddCookie(forged)
+	forgedRec := httptest.NewRecorder()
+	ctx.handler.ServeHTTP(forgedRec, forgedReq)
+	if forgedRec.Code != http.StatusOK {
+		t.Fatalf("expected status %d, got %d", http.StatusOK, forgedRec.Code)
+	}
+
+	refreshReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/auth/refresh", nil)
+	refreshReq.AddCookie(validCookie)
+	refreshRec := httptest.NewRecorder()
+	ctx.handler.ServeHTTP(refreshRec, refreshReq)
+	if refreshRec.Code != http.StatusOK {
+		t.Fatalf("expected status %d after forged logout, got %d: %s", http.StatusOK, refreshRec.Code, refreshRec.Body.String())
 	}
 }
 

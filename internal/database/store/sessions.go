@@ -32,18 +32,27 @@ func (s *Store) GetSession(ctx context.Context, sessionID string) (auth.Session,
 	return row.toDomain(), nil
 }
 
-// RotateSession only succeeds while the stored hash still matches expectedHash
-// and the session is not revoked, which keeps refresh-token reuse detectable.
-func (s *Store) RotateSession(ctx context.Context, sessionID string, expectedHash string, nextHash string, lastUsedAt time.Time, idleExpiresAt time.Time) (bool, error) {
+// RotateSession only succeeds while the presented hash still matches the stored current
+// hash or a previous hash inside its reuse-grace window, and the session is not revoked.
+// On success the consumed hash becomes the new previous generation, leaving a short
+// window in which a concurrent or retried rotation is accepted instead of read as reuse.
+//
+// The window is anchored to the rotation that consumed the token: only a match against the
+// current hash opens a fresh deadline. A replay of the previous hash keeps the existing
+// deadline, so a stolen previous token cannot be replayed indefinitely to keep its own
+// grace window alive and dodge reuse detection.
+func (s *Store) RotateSession(ctx context.Context, sessionID string, expectedHash string, nextHash string, lastUsedAt time.Time, idleExpiresAt time.Time, reuseGrace time.Duration) (bool, error) {
 	result, updateErr := s.db.NewUpdate().
 		Model((*sessionRow)(nil)).
 		Set("refresh_token_hash = ?", nextHash).
+		Set("prev_token_hash = ?", expectedHash).
+		Set("prev_token_valid_until = CASE WHEN refresh_token_hash = ? THEN ? ELSE prev_token_valid_until END", expectedHash, unixSeconds(lastUsedAt.Add(reuseGrace))).
 		Set("last_used_at = ?", unixSeconds(lastUsedAt)).
 		Set("last_rotated_at = ?", unixSeconds(lastUsedAt)).
 		Set("idle_expires_at = ?", unixSeconds(idleExpiresAt)).
 		Where("id = ?", sessionID).
-		Where("refresh_token_hash = ?", expectedHash).
 		Where("revoked_at IS NULL").
+		Where("(refresh_token_hash = ? OR (prev_token_hash = ? AND prev_token_valid_until >= ?))", expectedHash, expectedHash, unixSeconds(lastUsedAt)).
 		Exec(ctx)
 	if updateErr != nil {
 		return false, fmt.Errorf("auth: rotate refresh session: %w", updateErr)
