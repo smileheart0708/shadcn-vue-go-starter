@@ -127,7 +127,7 @@ func (Driver) CaseInsensitiveEqual(column string) string {
 }
 
 func (Driver) CaseInsensitiveLike(column string) string {
-	return "LOWER(" + column + ") LIKE LOWER(?)"
+	return "LOWER(" + column + ") LIKE LOWER(?) ESCAPE E'\\\\'"
 }
 
 func closeOnError(sqldb *sql.DB, operation string) {

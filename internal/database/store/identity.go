@@ -231,7 +231,7 @@ func (s *Store) ListUsers(ctx context.Context, params identity.ListUsersParams) 
 		Offset(int64((params.Page - 1) * params.PageSize))
 
 	if params.Query != "" {
-		pattern := "%" + params.Query + "%"
+		pattern := "%" + escapeLikeTerm(params.Query) + "%"
 		query = query.Where(
 			"("+s.dialect.CaseInsensitiveLike("u.username")+" OR "+s.dialect.CaseInsensitiveLike("u.email")+")",
 			pattern,
@@ -257,6 +257,12 @@ func (s *Store) ListUsers(ctx context.Context, params identity.ListUsersParams) 
 		PageSize: params.PageSize,
 		Total:    int(total),
 	}, nil
+}
+
+// escapeLikeTerm keeps user input literal inside a LIKE pattern. Without it a search
+// term of "_" or "%" matches every user, and an unescaped backslash breaks the pattern.
+func escapeLikeTerm(term string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(term)
 }
 
 func (s *Store) getUser(ctx context.Context, idb bun.IDB, userID int64) (identity.User, error) {

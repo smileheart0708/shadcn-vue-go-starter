@@ -31,6 +31,10 @@ WHERE role = 'owner';
 
 CREATE INDEX users_status_idx ON users (status);
 
+-- Admin user list orders by created_at DESC, id DESC; without this index every page has
+-- to sort the whole table before LIMIT can drop the rows it does not return.
+CREATE INDEX users_created_at_id_idx ON users (created_at DESC, id DESC);
+
 CREATE TABLE credentials (
     user_id BIGINT PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
     password_hash TEXT NOT NULL,

@@ -188,8 +188,10 @@ func (Driver) CaseInsensitiveEqual(column string) string {
 }
 
 // CaseInsensitiveLike returns the SQLite case-insensitive LIKE predicate.
+// SQLite has no default LIKE escape character, so ESCAPE must be spelled out or a
+// literal backslash in a search term would break the pattern.
 func (Driver) CaseInsensitiveLike(column string) string {
-	return column + " LIKE ? COLLATE NOCASE"
+	return column + " LIKE ? COLLATE NOCASE ESCAPE '\\'"
 }
 
 func withPragmas(dsn string) string {

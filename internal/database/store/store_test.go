@@ -177,6 +177,17 @@ func TestListUsersFiltersPagesAndReportsLastActivity(t *testing.T) {
 		t.Fatal("LastActiveAt = nil, want the session activity timestamp")
 	}
 
+	// LIKE metacharacters in the search term must match literally, not act as wildcards.
+	for _, wildcard := range []string{"%", "_"} {
+		matches, err := repository.ListUsers(ctx, identity.ListUsersParams{Query: wildcard, Page: 1, PageSize: 10})
+		if err != nil {
+			t.Fatalf("ListUsers(query %q) error = %v", wildcard, err)
+		}
+		if matches.Total != 0 {
+			t.Fatalf("ListUsers(query %q) matched %d users, want 0", wildcard, matches.Total)
+		}
+	}
+
 	if _, err := repository.SetUserStatus(ctx, created[1].ID, identity.StatusDisabled); err != nil {
 		t.Fatalf("SetUserStatus() error = %v", err)
 	}

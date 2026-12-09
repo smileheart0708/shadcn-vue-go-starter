@@ -47,7 +47,7 @@ func TestCaseInsensitivePredicates(t *testing.T) {
 	if got := New().CaseInsensitiveEqual("u.username"); got != "LOWER(u.username) = LOWER(?)" {
 		t.Fatalf("CaseInsensitiveEqual() = %q", got)
 	}
-	if got := New().CaseInsensitiveLike("u.email"); got != "LOWER(u.email) LIKE LOWER(?)" {
+	if got := New().CaseInsensitiveLike("u.email"); got != "LOWER(u.email) LIKE LOWER(?) ESCAPE E'\\\\'" {
 		t.Fatalf("CaseInsensitiveLike() = %q", got)
 	}
 }
