@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"main/internal/authorization"
-	"main/internal/identity"
 )
 
 // The empty-capability case is the one that regresses silently: `null` is valid
@@ -17,7 +16,7 @@ func TestViewerAuthorizationResponseEncodesEmptyCapabilitiesAsArray(t *testing.T
 	t.Parallel()
 
 	payload, err := json.Marshal(toViewerAuthorizationResponse(authorization.ViewerAuthorization{
-		Role:         identity.RoleUser,
+		Role:         authorization.RoleUser,
 		Capabilities: []authorization.Capability{},
 	}))
 	if err != nil {
@@ -33,7 +32,7 @@ func TestViewerAuthorizationResponseSerializesCapabilityStrings(t *testing.T) {
 	t.Parallel()
 
 	response := toViewerAuthorizationResponse(authorization.ViewerAuthorization{
-		Role: identity.RoleOwner,
+		Role: authorization.RoleOwner,
 		Capabilities: []authorization.Capability{
 			authorization.CapabilityManagementUsersRead,
 			authorization.CapabilitySystemSettingsUpdate,
@@ -44,8 +43,8 @@ func TestViewerAuthorizationResponseSerializesCapabilityStrings(t *testing.T) {
 	if !slices.Equal(response.Capabilities, want) {
 		t.Fatalf("expected capabilities %v, got %v", want, response.Capabilities)
 	}
-	if response.Role != identity.RoleOwner {
-		t.Fatalf("expected role %q, got %q", identity.RoleOwner, response.Role)
+	if response.Role != authorization.RoleOwner {
+		t.Fatalf("expected role %q, got %q", authorization.RoleOwner, response.Role)
 	}
 }
 

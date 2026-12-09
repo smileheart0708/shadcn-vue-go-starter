@@ -2,17 +2,14 @@ package auth
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
-	"main/internal/accountpolicies"
+	"main/internal/account"
 	"main/internal/authorization"
-	"main/internal/identity"
+	"main/internal/password"
 )
 
 const (
@@ -26,16 +23,15 @@ const (
 )
 
 var (
-	ErrMissingBearerToken     = errors.New("auth: missing bearer token")
-	ErrInvalidToken           = errors.New("auth: invalid token")
-	ErrInvalidCredentials     = errors.New("auth: invalid credentials")
-	ErrAccountDisabled        = errors.New("auth: account disabled")
-	ErrInvalidRefreshToken    = errors.New("auth: invalid refresh token")
-	ErrRefreshTokenExpired    = errors.New("auth: refresh token expired")
-	ErrRefreshTokenRevoked    = errors.New("auth: refresh token revoked")
-	ErrTokenReuseDetected     = errors.New("auth: refresh token reuse detected")
-	ErrRegistrationDisabled   = errors.New("auth: registration is disabled")
-	ErrPasswordTooShort       = errors.New("auth: password too short")
+	ErrInvalidToken         = errors.New("auth: invalid token")
+	ErrInvalidCredentials   = errors.New("auth: invalid credentials")
+	ErrAccountDisabled      = errors.New("auth: account disabled")
+	ErrInvalidRefreshToken  = errors.New("auth: invalid refresh token")
+	ErrRefreshTokenExpired  = errors.New("auth: refresh token expired")
+	ErrRefreshTokenRevoked  = errors.New("auth: refresh token revoked")
+	ErrTokenReuseDetected   = errors.New("auth: refresh token reuse detected")
+	ErrRegistrationDisabled = errors.New("auth: registration is disabled")
+
 	ErrCurrentPasswordInvalid = errors.New("auth: current password invalid")
 	ErrSessionNotFound        = errors.New("auth: session not found")
 )
@@ -59,7 +55,7 @@ type Options struct {
 	TTL                time.Duration
 	RefreshIdleTTL     time.Duration
 	RefreshAbsoluteTTL time.Duration
-	RefreshCookieName  string
+
 	// RefreshReuseGrace bounds the previous-generation acceptance window; zero uses the
 	// default.
 	RefreshReuseGrace time.Duration
@@ -70,12 +66,8 @@ type Service struct {
 	ttl                time.Duration
 	refreshIdleTTL     time.Duration
 	refreshAbsoluteTTL time.Duration
-	refreshCookieName  string
 	refreshReuseGrace  time.Duration
-	sessions           SessionRepository
-	identities         *identity.Service
-	authorization      *authorization.Service
-	policies           *accountpolicies.Service
+	repository         Repository
 }
 
 type Principal struct {
@@ -86,12 +78,11 @@ type Principal struct {
 
 type Actor struct {
 	Principal
-	User          identity.User
-	Authorization authorization.ViewerAuthorization
+	Viewer
 }
 
 type Viewer struct {
-	User          identity.User
+	User          account.User
 	Authorization authorization.ViewerAuthorization
 }
 
@@ -100,18 +91,6 @@ type SessionResult struct {
 	AccessToken  string
 	ExpiresAt    time.Time
 	RefreshToken string
-}
-
-type RegisterParams struct {
-	Username string
-	Email    *string
-	Password string
-}
-
-type refreshClaims struct {
-	SessionID       string `json:"sid"`
-	SecurityVersion int64  `json:"sv"`
-	jwt.RegisteredClaims
 }
 
 type Session struct {
@@ -134,9 +113,14 @@ type Session struct {
 	UserAgent           *string
 }
 
-// SessionRepository is the persistence seam for refresh-token state. Its
+// Repository is the persistence seam for refresh-token state. Its
 // mutation methods own their transaction so token safety is not driver-specific.
-type SessionRepository interface {
+type Repository interface {
+	GetAuthRecordByID(context.Context, int64) (account.AuthRecord, error)
+	GetAuthRecordByIdentifier(context.Context, string) (account.AuthRecord, error)
+	GetUserBasicByID(context.Context, int64) (account.User, error)
+	GetPolicies(context.Context) (account.Policies, error)
+	RegisterUser(ctx context.Context, params account.CreateUserParams, issue func(account.User) (Session, error)) error
 	CreateSession(ctx context.Context, session Session) error
 	GetSession(ctx context.Context, sessionID string) (Session, error)
 	RotateSession(ctx context.Context, sessionID string, expectedHash string, nextHash string, lastUsedAt time.Time, idleExpiresAt time.Time, reuseGrace time.Duration) (bool, error)
@@ -144,7 +128,7 @@ type SessionRepository interface {
 	UpdatePasswordAndRevokeSessions(ctx context.Context, userID int64, passwordHash string, changedAt time.Time) error
 }
 
-func NewService(options Options, sessions SessionRepository, identities *identity.Service, authorizationService *authorization.Service, policies *accountpolicies.Service) *Service {
+func NewService(options Options, repository Repository) *Service {
 	if options.TTL <= 0 {
 		options.TTL = defaultAccessTTL
 	}
@@ -163,22 +147,16 @@ func NewService(options Options, sessions SessionRepository, identities *identit
 		ttl:                options.TTL,
 		refreshIdleTTL:     options.RefreshIdleTTL,
 		refreshAbsoluteTTL: options.RefreshAbsoluteTTL,
-		refreshCookieName:  ResolveRefreshCookieName(options),
 		refreshReuseGrace:  options.RefreshReuseGrace,
-		sessions:           sessions,
-		identities:         identities,
-		authorization:      authorizationService,
-		policies:           policies,
+		repository:         repository,
 	}
 }
 
-func (s *Service) AuthenticateRequest(ctx context.Context, header string) (Actor, error) {
-	token, err := BearerTokenFromHeader(header)
-	if err != nil {
-		return Actor{}, err
-	}
+// RefreshLifetime includes the effective default used for session expiry.
+func (s *Service) RefreshLifetime() time.Duration { return s.refreshAbsoluteTTL }
 
-	principal, err := s.ParseAccessToken(token)
+func (s *Service) Authenticate(ctx context.Context, token string) (Actor, error) {
+	principal, err := s.parseAccessToken(token)
 	if err != nil {
 		return Actor{}, err
 	}
@@ -186,74 +164,27 @@ func (s *Service) AuthenticateRequest(ctx context.Context, header string) (Actor
 	return s.RevalidateActor(ctx, principal)
 }
 
-func (s *Service) BuildViewer(ctx context.Context, userID int64) (Viewer, error) {
-	user, err := s.identities.GetUserByID(ctx, userID)
-	if err != nil {
-		return Viewer{}, err
-	}
-
-	viewerAuthorization, err := s.buildViewerAuthorization(ctx, user.Role)
-	if err != nil {
-		return Viewer{}, err
-	}
-
-	return Viewer{
-		User:          user,
-		Authorization: viewerAuthorization,
-	}, nil
-}
-
-func (s *Service) Login(ctx context.Context, identifier string, password string, ip string, userAgent string) (SessionResult, error) {
-	record, err := s.identities.GetAuthRecordByIdentifier(ctx, identifier)
-	var hash passwordHash
-	if err == nil {
-		hash, err = parsePasswordHash(record.PasswordHash)
-		if err != nil {
-			return SessionResult{}, err
-		}
-	} else if !errors.Is(err, identity.ErrUserNotFound) {
+func (s *Service) Login(ctx context.Context, identifier string, rawPassword string, ip string, userAgent string) (SessionResult, error) {
+	record, err := s.repository.GetAuthRecordByIdentifier(ctx, strings.TrimSpace(identifier))
+	if err != nil && !errors.Is(err, account.ErrUserNotFound) {
 		return SessionResult{}, err
 	}
-
-	passwordMatches, err := hash.matchesLogin(ctx, password)
+	passwordMatches, err := password.VerifyLogin(ctx, rawPassword, record.PasswordHash, err == nil)
 	if err != nil {
 		return SessionResult{}, fmt.Errorf("auth: verify password: %w", err)
 	}
 	if !passwordMatches {
 		return SessionResult{}, ErrInvalidCredentials
 	}
-	if record.Status != identity.StatusActive {
+	if record.Status != account.StatusActive {
 		return SessionResult{}, ErrAccountDisabled
 	}
 
-	result, err := s.IssueSessionForUser(ctx, record.User, ip, userAgent)
-	if err != nil {
-		return SessionResult{}, err
-	}
-	return result, nil
+	return s.issueSessionForUser(ctx, record.User, ip, userAgent)
 }
 
-// ValidateNewAccount checks the username/password pair of every entry point that
-// creates an account (setup, registration, administrative creation).
-//
-// The order is the contract, not an implementation detail: hashing is deliberately
-// expensive, so an invalid username must be rejected *before* HashPassword runs, and
-// it must win over a short password so all entry points answer the same error code
-// when both fields are invalid. Handler-level pre-checks used to enforce this; keeping
-// it here means the rule survives a new caller that forgets to validate.
-func ValidateNewAccount(username string, password string) error {
-	if err := identity.ValidateUsername(username); err != nil {
-		return err
-	}
-	if passwordTooShort(password) {
-		return ErrPasswordTooShort
-	}
-
-	return nil
-}
-
-func (s *Service) Register(ctx context.Context, params RegisterParams, ip string, userAgent string) (SessionResult, error) {
-	policies, err := s.policies.Get(ctx)
+func (s *Service) Register(ctx context.Context, input account.NewUser, ip string, userAgent string) (SessionResult, error) {
+	policies, err := s.repository.GetPolicies(ctx)
 	if err != nil {
 		return SessionResult{}, err
 	}
@@ -263,68 +194,29 @@ func (s *Service) Register(ctx context.Context, params RegisterParams, ip string
 		return SessionResult{}, ErrRegistrationDisabled
 	}
 
-	if validationErr := ValidateNewAccount(params.Username, params.Password); validationErr != nil {
-		return SessionResult{}, validationErr
-	}
-
-	passwordHash, err := HashPassword(ctx, params.Password)
+	params, err := input.Prepare(ctx)
 	if err != nil {
 		return SessionResult{}, err
 	}
-
-	user, err := s.identities.CreateUser(ctx, identity.CreateUserParams{
-		Username:     params.Username,
-		Email:        params.Email,
-		PasswordHash: passwordHash,
-		Role:         identity.RoleUser,
+	var result SessionResult
+	err = s.repository.RegisterUser(ctx, params, func(user account.User) (Session, error) {
+		session, issued, issueErr := s.newSession(user, policies.Authorization(user.Role), ip, userAgent)
+		result = issued
+		return session, issueErr
 	})
-	if err != nil {
-		return SessionResult{}, err
-	}
-
-	result, err := s.IssueSessionForUser(ctx, user, ip, userAgent)
 	if err != nil {
 		return SessionResult{}, err
 	}
 	return result, nil
 }
 
-// CreateManagedUserParams is the administrative counterpart of registration.
-type CreateManagedUserParams struct {
-	Username string
-	Email    *string
-	Password string
-}
-
-// CreateManagedUser creates an account on behalf of an administrator.
-//
-// Accounts created this way are always plain users — promoting someone is a separate
-// decision with its own authorization rule, never a side effect of creating the account.
-func (s *Service) CreateManagedUser(ctx context.Context, params CreateManagedUserParams) (identity.User, error) {
-	if validationErr := ValidateNewAccount(params.Username, params.Password); validationErr != nil {
-		return identity.User{}, validationErr
-	}
-
-	passwordHash, err := HashPassword(ctx, params.Password)
-	if err != nil {
-		return identity.User{}, err
-	}
-
-	return s.identities.CreateUser(ctx, identity.CreateUserParams{
-		Username:     params.Username,
-		Email:        params.Email,
-		PasswordHash: passwordHash,
-		Role:         identity.RoleUser,
-	})
-}
-
 func (s *Service) Refresh(ctx context.Context, rawToken string) (SessionResult, error) {
-	sessionID, _, err := ParseRefreshToken(rawToken)
+	sessionID, err := refreshSessionID(rawToken)
 	if err != nil {
 		return SessionResult{}, ErrInvalidRefreshToken
 	}
 
-	session, err := s.getSessionByID(ctx, sessionID)
+	session, err := s.repository.GetSession(ctx, sessionID)
 	if errors.Is(err, ErrSessionNotFound) {
 		return SessionResult{}, ErrInvalidRefreshToken
 	}
@@ -365,8 +257,8 @@ func (s *Service) Refresh(ctx context.Context, rawToken string) (SessionResult, 
 		return SessionResult{}, ErrInvalidRefreshToken
 	}
 
-	user, err := s.identities.GetUserByID(ctx, session.UserID)
-	if errors.Is(err, identity.ErrUserNotFound) {
+	user, err := s.repository.GetUserBasicByID(ctx, session.UserID)
+	if errors.Is(err, account.ErrUserNotFound) {
 		if revokeErr := s.revokeSessionByID(ctx, session.ID, "user_not_found"); revokeErr != nil {
 			return SessionResult{}, revokeErr
 		}
@@ -375,7 +267,7 @@ func (s *Service) Refresh(ctx context.Context, rawToken string) (SessionResult, 
 	if err != nil {
 		return SessionResult{}, err
 	}
-	if user.Status != identity.StatusActive {
+	if user.Status != account.StatusActive {
 		if revokeErr := s.revokeSessionByID(ctx, session.ID, "account_disabled"); revokeErr != nil {
 			return SessionResult{}, revokeErr
 		}
@@ -429,12 +321,12 @@ func (s *Service) Refresh(ctx context.Context, rawToken string) (SessionResult, 
 }
 
 func (s *Service) Logout(ctx context.Context, rawToken string) error {
-	sessionID, _, err := ParseRefreshToken(rawToken)
+	sessionID, err := refreshSessionID(rawToken)
 	if err != nil {
 		return err
 	}
 
-	session, err := s.getSessionByID(ctx, sessionID)
+	session, err := s.repository.GetSession(ctx, sessionID)
 	if errors.Is(err, ErrSessionNotFound) {
 		return nil
 	}
@@ -455,16 +347,16 @@ func (s *Service) Logout(ctx context.Context, rawToken string) error {
 }
 
 func (s *Service) ChangePassword(ctx context.Context, actor Actor, currentPassword string, newPassword string) error {
-	if passwordTooShort(newPassword) {
-		return ErrPasswordTooShort
+	if password.TooShort(newPassword) {
+		return password.ErrTooShort
 	}
 
-	record, err := s.identities.GetAuthRecordByID(ctx, actor.User.ID)
+	record, err := s.repository.GetAuthRecordByID(ctx, actor.User.ID)
 	if err != nil {
 		return err
 	}
 
-	passwordMatches, err := VerifyPassword(ctx, currentPassword, record.PasswordHash)
+	passwordMatches, err := password.Verify(ctx, currentPassword, record.PasswordHash)
 	if err != nil {
 		return fmt.Errorf("auth: verify current password: %w", err)
 	}
@@ -472,117 +364,70 @@ func (s *Service) ChangePassword(ctx context.Context, actor Actor, currentPasswo
 		return ErrCurrentPasswordInvalid
 	}
 
-	passwordHash, err := HashPassword(ctx, newPassword)
+	passwordHash, err := password.Hash(ctx, newPassword)
 	if err != nil {
 		return err
 	}
 
-	sessions, err := s.requireSessions()
-	if err != nil {
-		return err
-	}
-	if updateErr := sessions.UpdatePasswordAndRevokeSessions(ctx, actor.User.ID, passwordHash, time.Now().UTC()); updateErr != nil {
+	if updateErr := s.repository.UpdatePasswordAndRevokeSessions(ctx, actor.User.ID, passwordHash, time.Now().UTC()); updateErr != nil {
 		return fmt.Errorf("auth: change password: %w", updateErr)
 	}
 	return nil
 }
 
-func (s *Service) IssueSessionForUser(ctx context.Context, user identity.User, ip string, userAgent string) (SessionResult, error) {
-	if user.Status != identity.StatusActive {
-		return SessionResult{}, ErrAccountDisabled
-	}
-
-	now := time.Now().UTC()
-	sessionID, err := randomTokenComponent(16)
+func (s *Service) issueSessionForUser(ctx context.Context, user account.User, ip, userAgent string) (SessionResult, error) {
+	grants, err := s.buildViewerAuthorization(ctx, user.Role)
 	if err != nil {
 		return SessionResult{}, err
 	}
-	sessionSecret, err := randomTokenComponent(32)
+	session, result, err := s.newSession(user, grants, ip, userAgent)
 	if err != nil {
 		return SessionResult{}, err
 	}
-
-	refreshToken := composeRefreshToken(sessionID, sessionSecret)
-	sessions, err := s.requireSessions()
-	if err != nil {
-		return SessionResult{}, err
-	}
-	// Same ordering rule as Refresh: the session row is the commit point, so the policy read
-	// that can fail has to happen before it. Otherwise a failed read leaves an orphan session
-	// row behind for a login the caller was told did not happen.
-	viewerAuthorization, err := s.buildViewerAuthorization(ctx, user.Role)
-	if err != nil {
-		return SessionResult{}, err
-	}
-	if createErr := sessions.CreateSession(ctx, Session{
-		ID:               sessionID,
-		UserID:           user.ID,
-		RefreshTokenHash: hashRefreshToken(refreshToken),
-		CreatedAt:        now,
-		LastUsedAt:       now,
-		ExpiresAt:        now.Add(s.refreshAbsoluteTTL),
-		IdleExpiresAt:    now.Add(s.refreshIdleTTL),
-		IP:               stringPointerOrNil(ip),
-		UserAgent:        stringPointerOrNil(userAgent),
-	}); createErr != nil {
+	if createErr := s.repository.CreateSession(ctx, session); createErr != nil {
 		return SessionResult{}, fmt.Errorf("auth: create refresh session: %w", createErr)
 	}
-
-	accessToken, expiresAt, err := s.issueAccessToken(user, sessionID)
-	if err != nil {
-		return SessionResult{}, s.revokeSessionAfterAccessTokenIssueFailure(ctx, sessionID, err)
-	}
-
-	return SessionResult{
-		Viewer: Viewer{
-			User:          user,
-			Authorization: viewerAuthorization,
-		},
-		AccessToken:  accessToken,
-		ExpiresAt:    expiresAt,
-		RefreshToken: refreshToken,
-	}, nil
+	return result, nil
 }
 
-func (s *Service) ParseAccessToken(token string) (Principal, error) {
-	parsed, err := jwt.ParseWithClaims(token, &refreshClaims{}, func(token *jwt.Token) (any, error) {
-		if token.Method.Alg() != jwt.SigningMethodHS256.Alg() {
-			return nil, ErrInvalidToken
-		}
-		return s.secret, nil
-	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
+func (s *Service) newSession(user account.User, grants authorization.ViewerAuthorization, ip, userAgent string) (Session, SessionResult, error) {
+	id, err := randomTokenComponent(16)
 	if err != nil {
-		return Principal{}, ErrInvalidToken
+		return Session{}, SessionResult{}, err
 	}
-
-	claims, ok := parsed.Claims.(*refreshClaims)
-	if !ok {
-		return Principal{}, ErrInvalidToken
+	secret, err := randomTokenComponent(32)
+	if err != nil {
+		return Session{}, SessionResult{}, err
 	}
-
-	userID, err := strconv.ParseInt(claims.Subject, 10, 64)
-	if err != nil || userID <= 0 || claims.SecurityVersion <= 0 || strings.TrimSpace(claims.SessionID) == "" {
-		return Principal{}, ErrInvalidToken
+	access, expires, err := s.issueAccessToken(user, id)
+	if err != nil {
+		return Session{}, SessionResult{}, err
 	}
-
-	return Principal{
-		UserID:          userID,
-		SessionID:       claims.SessionID,
-		SecurityVersion: claims.SecurityVersion,
+	refresh := composeRefreshToken(id, secret)
+	now := time.Now().UTC()
+	session := Session{
+		ID: id, UserID: user.ID, RefreshTokenHash: hashRefreshToken(refresh),
+		CreatedAt: now, LastUsedAt: now,
+		ExpiresAt: now.Add(s.refreshAbsoluteTTL), IdleExpiresAt: now.Add(s.refreshIdleTTL),
+		IP: stringPointerOrNil(ip), UserAgent: stringPointerOrNil(userAgent),
+	}
+	return session, SessionResult{
+		Viewer:      Viewer{User: user, Authorization: grants},
+		AccessToken: access, ExpiresAt: expires, RefreshToken: refresh,
 	}, nil
 }
 
 // RevalidateActor re-reads the user, session and policies behind principal. It backs
-// both AuthenticateRequest and the periodic SSE heartbeat: a long-lived connection
+// both Authenticate and the periodic SSE heartbeat: a long-lived connection
 // outlives RequireAuth, so logging out, disabling the account or changing its role must
 // end the stream without waiting for the access token to expire. Re-reading the session
 // (instead of parsing the bearer token again) is deliberate — the token may expire while
 // the session is still valid, and killing a legitimate stream every ten minutes is not
 // the goal.
 func (s *Service) RevalidateActor(ctx context.Context, principal Principal) (Actor, error) {
-	user, err := s.identities.GetUserBasicByID(ctx, principal.UserID)
+	user, err := s.repository.GetUserBasicByID(ctx, principal.UserID)
 	switch {
-	case errors.Is(err, identity.ErrUserNotFound):
+	case errors.Is(err, account.ErrUserNotFound):
 		return Actor{}, ErrInvalidToken
 	case err != nil:
 		// Only a genuinely gone user is a bad token. A database outage or a cancelled
@@ -592,11 +437,11 @@ func (s *Service) RevalidateActor(ctx context.Context, principal Principal) (Act
 		// the same bug on the access-token path.
 		return Actor{}, err
 	}
-	if user.SecurityVersion != principal.SecurityVersion || user.Status != identity.StatusActive {
+	if user.SecurityVersion != principal.SecurityVersion || user.Status != account.StatusActive {
 		return Actor{}, ErrInvalidToken
 	}
 
-	session, err := s.getSessionByID(ctx, principal.SessionID)
+	session, err := s.repository.GetSession(ctx, principal.SessionID)
 	switch {
 	case errors.Is(err, ErrSessionNotFound):
 		return Actor{}, ErrInvalidToken
@@ -629,55 +474,16 @@ func (s *Service) RevalidateActor(ctx context.Context, principal Principal) (Act
 }
 
 func (s *Service) buildViewerAuthorization(ctx context.Context, role string) (authorization.ViewerAuthorization, error) {
-	policies, err := s.policies.Get(ctx)
+	policies, err := s.repository.GetPolicies(ctx)
 	if err != nil {
 		return authorization.ViewerAuthorization{}, err
 	}
 
-	// An owner must not delete themselves: that is how an installation loses its last
-	// administrator. Rank decides who counts as top-level, so a role inserted above
-	// owner inherits the restriction without touching this line.
-	allowSelfDelete := policies.SelfServiceAccountDeletionEnabled && !identity.IsHighestRole(role)
-
-	return s.authorization.ViewerAuthorization(role, authorization.ViewerOptions{
-		AllowSelfDelete: allowSelfDelete,
-	}), nil
-}
-
-func (s *Service) issueAccessToken(user identity.User, sessionID string) (string, time.Time, error) {
-	now := time.Now().UTC()
-	expiresAt := now.Add(s.ttl)
-
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, refreshClaims{
-		SessionID:       sessionID,
-		SecurityVersion: user.SecurityVersion,
-		Subject:         strconv.FormatInt(user.ID, 10),
-		IssuedAt:        jwt.NewNumericDate(now),
-		NotBefore:       jwt.NewNumericDate(now),
-		ExpiresAt:       jwt.NewNumericDate(expiresAt),
-	})
-
-	encoded, err := token.SignedString(s.secret)
-	if err != nil {
-		return "", time.Time{}, fmt.Errorf("auth: sign access token: %w", err)
-	}
-	return encoded, expiresAt, nil
-}
-
-func (s *Service) getSessionByID(ctx context.Context, sessionID string) (Session, error) {
-	sessions, err := s.requireSessions()
-	if err != nil {
-		return Session{}, err
-	}
-	return sessions.GetSession(ctx, sessionID)
+	return policies.Authorization(role), nil
 }
 
 func (s *Service) rotateSession(ctx context.Context, sessionID string, expectedHash string, nextHash string, now time.Time, idleExpiresAt time.Time) (bool, error) {
-	sessions, err := s.requireSessions()
-	if err != nil {
-		return false, err
-	}
-	rotated, err := sessions.RotateSession(ctx, sessionID, expectedHash, nextHash, now, idleExpiresAt, s.refreshReuseGrace)
+	rotated, err := s.repository.RotateSession(ctx, sessionID, expectedHash, nextHash, now, idleExpiresAt, s.refreshReuseGrace)
 	if err != nil {
 		return false, fmt.Errorf("auth: rotate refresh session: %w", err)
 	}
@@ -685,21 +491,10 @@ func (s *Service) rotateSession(ctx context.Context, sessionID string, expectedH
 }
 
 func (s *Service) revokeSessionByID(ctx context.Context, sessionID string, reason string) error {
-	sessions, err := s.requireSessions()
-	if err != nil {
-		return err
-	}
-	if revokeErr := sessions.RevokeSession(ctx, sessionID, strings.TrimSpace(reason), time.Now().UTC()); revokeErr != nil {
+	if revokeErr := s.repository.RevokeSession(ctx, sessionID, strings.TrimSpace(reason), time.Now().UTC()); revokeErr != nil {
 		return fmt.Errorf("auth: revoke session: %w", revokeErr)
 	}
 	return nil
-}
-
-func (s *Service) requireSessions() (SessionRepository, error) {
-	if s == nil || s.sessions == nil {
-		return nil, errors.New("auth: nil service")
-	}
-	return s.sessions, nil
 }
 
 func (s *Service) revokeSessionAfterAccessTokenIssueFailure(ctx context.Context, sessionID string, issueErr error) error {
@@ -707,11 +502,6 @@ func (s *Service) revokeSessionAfterAccessTokenIssueFailure(ctx context.Context,
 		return errors.Join(issueErr, fmt.Errorf("auth: revoke session after access token issue failure: %w", revokeErr))
 	}
 	return issueErr
-}
-
-// constantTimeHashEqual compares two token hashes without leaking their equality timing.
-func constantTimeHashEqual(stored string, presented string) bool {
-	return subtle.ConstantTimeCompare([]byte(stored), []byte(presented)) == 1
 }
 
 func stringPointerOrNil(value string) *string {

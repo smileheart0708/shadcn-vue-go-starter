@@ -14,17 +14,10 @@ import (
 	"syscall"
 	"time"
 
-	"main/internal/accountpolicies"
 	"main/internal/auth"
-	"main/internal/authorization"
-	"main/internal/avatar"
 	"main/internal/config"
-	"main/internal/database"
-	"main/internal/httpapi"
-	"main/internal/identity"
 	"main/internal/installation"
 	"main/internal/logging"
-	"main/internal/setup"
 )
 
 const shutdownTimeout = 10 * time.Second
@@ -80,85 +73,14 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("open listener: %w", err)
 	}
-	// No Close here: Serve closes the listener on return, and the only exit
-	// before Serve is a failed installation.New, which ends in os.Exit.
-	// Re-add a Close only if run() ever becomes callable in-process.
-
-	var installationService *installation.Service
-	// Set by PrepareRuntime before anything is published. buildAPI must never run
-	// while it is empty, or every token would be signed with an empty key.
-	var jwtSecret string
-	buildAPI := func(runtime *database.Runtime) http.Handler {
-		store := runtime.Store
-		authorizationService := authorization.NewService()
-		identityService := identity.NewService(store)
-		accountPoliciesService := accountpolicies.NewService(store)
-		setupService := setup.NewService(store)
-		authService := auth.NewService(auth.Options{
-			Secret:             []byte(jwtSecret),
-			TTL:                cfg.JWTTTL,
-			RefreshIdleTTL:     cfg.RefreshIdleTTL,
-			RefreshAbsoluteTTL: cfg.RefreshAbsoluteTTL,
-			RefreshCookieName:  cfg.RefreshCookieName,
-		}, store, identityService, authorizationService, accountPoliciesService)
-
-		return httpapi.NewAPIHandlerWithOptions(httpapi.HandlerOptions{
-			Logger:          logger,
-			LogStream:       logStream,
-			Auth:            authService,
-			Authorization:   authorizationService,
-			Identity:        identityService,
-			Setup:           setupService,
-			Installation:    installationService,
-			AccountPolicies: accountPoliciesService,
-			Avatars:         avatar.New(dataDir),
-			LogAPIRequests:  cfg.APIRequestLogEnabled,
-		})
-	}
-
-	// installation.New only activates a runtime and never publishes, so the closure
-	// below cannot observe this nil between here and the assignment.
-	var dispatcher *httpapi.Dispatcher
-	// Reconcile before publishing the upload route: no Save can be in flight yet, so
-	// an unreferenced avatar file is genuinely orphaned. The Publish callback also runs
-	// on setup completion, where the bootstrap API is still the only handler.
-	publish := func(runtime *database.Runtime) {
-		reconcileAvatars(runtime, dataDir, logger)
-		dispatcher.Publish(buildAPI(runtime))
-	}
-	installationService, err = installation.New(context.Background(), installation.Options{
-		DataDir:        dataDir,
-		SelectionStore: database.NewSelectionStore(dataDir),
-		// PrepareRuntime resolves the signing secret before the owner transaction
-		// commits; buildAPI then reuses it instead of reading the database again.
-		PrepareRuntime: func(ctx context.Context, runtime *database.Runtime) error {
-			secret, resolveErr := auth.ResolveJWTSecret(ctx, runtime.Store, cfg.JWTSecret)
-			if resolveErr != nil {
-				return fmt.Errorf("resolve JWT secret: %w", resolveErr)
-			}
-			jwtSecret = secret
-			return nil
-		},
-		Publish: publish,
-	})
+	handler, installationService, err := newApplication(context.Background(), cfg, dataDir, frontendAssets, logger, logStream)
 	if err != nil {
-		return fmt.Errorf("initialize installation: %w", err)
+		return errors.Join(err, listener.Close())
 	}
 	defer closeInstallation(installationService)
 
-	bootstrapAPI := httpapi.NewBootstrapAPIHandler(httpapi.BootstrapOptions{
-		Logger:         logger,
-		Installation:   installationService,
-		LogAPIRequests: cfg.APIRequestLogEnabled,
-	})
-	dispatcher = httpapi.NewDispatcher(frontendAssets, bootstrapAPI)
-
-	if runtime := installationService.Runtime(); runtime != nil && installationService.State().Phase == installation.PhaseCompleted {
-		publish(runtime)
-	}
-
 	server := &http.Server{
-		Handler:           dispatcher,
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		// Long-lived responses (SSE) clear this deadline per-request via
@@ -219,19 +141,8 @@ func run() error {
 	return nil
 }
 
-// reconcileAvatars deletes avatar files no user row references. Callers must run it
-// before the upload route is published; see avatar.Store.Reconcile for why.
-func reconcileAvatars(runtime *database.Runtime, dataDir string, logger *slog.Logger) {
-	removed, err := avatar.New(dataDir).Reconcile(context.Background(), runtime.Store.ListAvatarPaths)
-	if err != nil {
-		logger.Warn("avatar reconciliation incomplete", "removed", removed, "error", err)
-	} else if removed > 0 {
-		logger.Info("removed orphaned avatar files", "count", removed)
-	}
-}
-
 func closeInstallation(service *installation.Service) {
-	hadDatabase := service.Runtime() != nil
+	hadDatabase := service.State().Phase != installation.PhaseDatabaseRequired
 	if err := service.Close(); err != nil {
 		slog.Error("failed to close installation database", "error", err)
 		return

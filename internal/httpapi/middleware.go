@@ -6,16 +6,16 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 
 	"main/internal/auth"
 	"main/internal/authorization"
-	"main/internal/setup"
 )
 
 type Middleware func(http.Handler) http.Handler
 
 type requestAuthenticator interface {
-	AuthenticateRequest(context.Context, string) (auth.Actor, error)
+	Authenticate(context.Context, string) (auth.Actor, error)
 }
 
 func Chain(handler http.Handler, middlewares ...Middleware) http.Handler {
@@ -24,23 +24,6 @@ func Chain(handler http.Handler, middlewares ...Middleware) http.Handler {
 		wrapped = middleware(wrapped)
 	}
 	return wrapped
-}
-
-func RequireSetupCompleted(setupService *setup.Service) Middleware {
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			state, err := setupService.GetState(r.Context())
-			if err != nil {
-				writeError(w, r, CodeInternalError, err)
-				return
-			}
-			if !state.SetupCompleted {
-				writeError(w, r, CodeSetupRequired)
-				return
-			}
-			next.ServeHTTP(w, r)
-		})
-	}
 }
 
 // RequireAuth authenticates the bearer token and puts the actor on the request
@@ -54,11 +37,14 @@ func RequireSetupCompleted(setupService *setup.Service) Middleware {
 func RequireAuth(authenticator requestAuthenticator) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			actor, err := authenticator.AuthenticateRequest(r.Context(), r.Header.Get("Authorization"))
+			token, parseErr := bearerTokenFromHeader(r.Header.Get("Authorization"))
+			if parseErr != nil {
+				writeError(w, r, CodeUnauthorized, parseErr)
+				return
+			}
+			actor, err := authenticator.Authenticate(r.Context(), token)
 			if err != nil {
 				switch {
-				case errors.Is(err, auth.ErrMissingBearerToken):
-					writeError(w, r, CodeUnauthorized, err)
 				case errors.Is(err, auth.ErrInvalidToken):
 					writeError(w, r, CodeInvalidToken, err)
 				default:
@@ -67,7 +53,7 @@ func RequireAuth(authenticator requestAuthenticator) Middleware {
 				return
 			}
 
-			next.ServeHTTP(w, r.WithContext(auth.WithActor(r.Context(), actor)))
+			next.ServeHTTP(w, r.WithContext(withActor(r.Context(), actor)))
 		})
 	}
 }
@@ -78,13 +64,13 @@ func RequireAuth(authenticator requestAuthenticator) Middleware {
 func RequireCapability(capability authorization.Capability) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			actor, ok := auth.ActorFromContext(r.Context())
+			actor, ok := actorFromContext(r.Context())
 			if !ok {
 				writeError(w, r, CodeUnauthorized)
 				return
 			}
 
-			if slices.Contains(actor.Authorization.Capabilities, capability) {
+			if actor.Authorization.Allows(capability) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -97,4 +83,50 @@ func RequireCapability(capability authorization.Capability) Middleware {
 			))
 		})
 	}
+}
+
+var errMissingBearerToken = errors.New("missing bearer token")
+
+func bearerTokenFromHeader(header string) (string, error) {
+	if header == "" {
+		return "", errMissingBearerToken
+	}
+
+	prefix, token, ok := strings.Cut(header, " ")
+	if !ok || !strings.EqualFold(prefix, "Bearer") {
+		return "", errMissingBearerToken
+	}
+
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", errMissingBearerToken
+	}
+	return token, nil
+}
+
+type contextKey struct{}
+
+var actorContextKey contextKey
+
+func withActor(ctx context.Context, actor auth.Actor) context.Context {
+	return context.WithValue(ctx, actorContextKey, actor)
+}
+
+func actorFromContext(ctx context.Context) (auth.Actor, bool) {
+	actor, ok := ctx.Value(actorContextKey).(auth.Actor)
+	return actor, ok
+}
+
+// requireActor returns the actor RequireAuth put on the request context.
+//
+// The middleware already rejects unauthenticated requests, so the `false` branch only
+// fires for a route registered without it. Keeping the check here instead of copying it
+// into every handler means a forgotten middleware fails closed with the same 401
+// everywhere, and the defensive branch cannot drift between endpoints.
+func requireActor(w http.ResponseWriter, r *http.Request) (auth.Actor, bool) {
+	actor, ok := actorFromContext(r.Context())
+	if !ok {
+		writeError(w, r, CodeUnauthorized)
+	}
+	return actor, ok
 }

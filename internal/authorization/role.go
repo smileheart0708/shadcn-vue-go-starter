@@ -1,12 +1,11 @@
-package identity
+package authorization
 
 import (
 	"slices"
 	"strings"
 )
 
-// Roles are part of the identity model: authorization policies, object-level
-// rules, and storage all read them from here, so there is exactly one source.
+// Roles are ordered by authority for object-level access decisions.
 const (
 	RoleOwner = "owner"
 	RoleUser  = "user"
@@ -60,12 +59,4 @@ func IsHighestRole(role string) bool {
 	}
 
 	return rank == roleOrder[0].Rank
-}
-
-func normalizeRole(role string) string {
-	if _, known := RoleRank(role); !known {
-		return ""
-	}
-
-	return strings.TrimSpace(role)
 }

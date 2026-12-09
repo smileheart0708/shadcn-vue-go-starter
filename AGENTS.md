@@ -8,9 +8,9 @@
 ## 代码结构与边界
 
 - Go module 名是 `main`，内部 import 形如 `main/internal/...`，不是常规模块路径。
-- 后端入口/组合根是 `main.go`；`internal/database` 是持久化组合根（选方言、迁移、装配 `store.Store`）；`internal/installation` 协调一次性建库/建 owner，完成后才 `Publish` 完整 API。
-- 依赖方向：`internal/httpapi` → 领域服务（`auth`、`authorization`、`identity`、`accountpolicies`、`setup`、`avatar`、`logging`）→ `store`/`database`。领域包不得反向 import `httpapi`。
-- 路由先注册在 `internal/httpapi/routes_*.go`，受保护路由必须挂在 `RequireSetupCompleted` + `RequireAuth` 分组下；能力校验只在服务端，前端 capability 镜像是 UI/路由用途。
+- `main.go` 管监听、信号与关停，`application.go` 装配服务。`internal/installation` 打开数据库后准备完整 handler，初始 owner 事务提交或恢复已完成的安装后才发布。安装端点始终可用。
+- `internal/account` 管账号资料、管理动作和账号策略，`internal/auth` 管登录、会话和注册事务，`internal/authorization` 管角色等级与 capability，`internal/password` 管密码校验和哈希预算。领域包声明需要的持久化接口，`internal/database/store` 提供共享 Bun 实现。
+- 路由集中在 `internal/httpapi/routes_api.go`。安装完成后由 `Dispatcher` 发布业务路由，受保护路由挂入 `RequireAuth` 分组，管理路由声明动作级 capability。`account` 判断操作者能否管理具体目标，并产生响应的 `actions`。前端 capability 镜像用于 UI 和路由。
 - 前端分层：`web/src/views` 页面，`web/src/components/ui` 为 shadcn 风格基础件（基于 `reka-ui`），`web/src/stores` Pinia 状态，`web/src/lib/api` ky 客户端 + zod 解析，`web/src/router` 守卫与路由元数据。
 
 ## 命令
@@ -45,13 +45,16 @@ pnpm format:check                # Prettier 检查
 
 ```powershell
 go test ./internal/httpapi -run TestErrorCodesMatchFrontendLocale
+# 设置 TEST_POSTGRES_URL 为专用 PostgreSQL 测试库的连接 URL，可在真实方言上运行相同的 Store 测试。
+# 测试用户须能创建 schema；每个测试独立创建并清理自己的 schema。
+go test -count=1 -race ./internal/database/store
 cd web
 pnpm exec vitest run src/lib/polling/manager.spec.ts
 ```
 
 ## 生成物与跨端契约（最容易改错）
 
-- `web/src/lib/auth/capabilities.generated.ts` 和 `web/src/lib/api/contract.generated.ts` 由 `internal/contractgen` 从 Go 目录生成，**禁止手改**；`go test ./...` 会逐字节对比。改 `internal/authorization/capability.go` 或 `internal/identity` 的角色/状态/action 后执行 `go generate ./internal/contractgen`。
+- `web/src/lib/auth/capabilities.generated.ts` 和 `web/src/lib/api/contract.generated.ts` 由 `internal/contractgen` 从 Go 目录生成，**禁止手改**；`go test ./...` 会逐字节对比。改 `internal/authorization` 的 capability、角色或 `internal/account` 的状态、管理动作后执行 `go generate ./internal/contractgen`。
 - capability 字符串有两处必须同步：const 块与 `capabilityOrder` 切片（Go 不能反射 const，漏掉不会编译报错但前端永远收不到）。
 - 错误码的单一事实源是 `internal/httpapi/error_codes.go`；每个 code 必须在**每个** `web/src/locales/*.json` 的 `apiError` 块有翻译。`internal/httpapi/error_codes_test.go` 双向校验，缺失或多余都失败。
 - 语言包：`zh-CN.json` 是参考包；新增文案必须同时改 `zh-CN.json` 与 `en-US.json`，并保持**相同的 key 顺序**（`locales.spec.ts` 会比对 keyPaths）。禁止动态拼键；链接文案用 `@:key` 语法。

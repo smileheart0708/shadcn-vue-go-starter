@@ -1,4 +1,4 @@
-package auth
+package password
 
 import (
 	"context"
@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	MinPasswordLength       = 8
+	MinLength               = 8
 	passwordSaltBytes       = 16
 	passwordHashBytes       = 32
 	passwordMemoryBudgetKiB = 76 * 1024
@@ -40,16 +40,17 @@ func (p passwordProfile) prefix() string {
 }
 
 var (
-	ErrPasswordHashBusy = errors.New("auth: password hashing queue is full")
-	passwordMemory      = semaphore.NewWeighted(passwordMemoryBudgetKiB)
-	passwordWaiters     = make(chan struct{}, passwordMaxWaiters)
+	ErrTooShort     = errors.New("password: too short")
+	ErrBusy         = errors.New("auth: password hashing queue is full")
+	passwordMemory  = semaphore.NewWeighted(passwordMemoryBudgetKiB)
+	passwordWaiters = make(chan struct{}, passwordMaxWaiters)
 )
 
 func (p passwordProfile) derive(ctx context.Context, password string, salt []byte) ([]byte, error) {
 	select {
 	case passwordWaiters <- struct{}{}:
 	default:
-		return nil, ErrPasswordHashBusy
+		return nil, ErrBusy
 	}
 	weight := int64(p.memoryKiB)
 	err := passwordMemory.Acquire(ctx, weight)
@@ -63,7 +64,7 @@ func (p passwordProfile) derive(ctx context.Context, password string, salt []byt
 	return argon2.IDKey([]byte(password), salt, p.passes, p.memoryKiB, p.threads, passwordHashBytes), nil
 }
 
-// passwordTooShort is the single length rule for setting a password; every entry point
+// TooShort is the single length rule for setting a password; every entry point
 // (setup, registration, administrative creation, change-password) must route here.
 //
 // It counts characters (code points), not bytes: len("密码密") is 9, so a byte-based
@@ -73,11 +74,11 @@ func (p passwordProfile) derive(ctx context.Context, password string, salt []byt
 // code-point count, so the client-side bound can only be looser than this one: a short
 // non-ASCII password reaches the server and gets the translated error instead of being
 // blocked in the browser with a message the UI cannot localise.
-func passwordTooShort(password string) bool {
-	return utf8.RuneCountInString(strings.TrimSpace(password)) < MinPasswordLength
+func TooShort(password string) bool {
+	return utf8.RuneCountInString(strings.TrimSpace(password)) < MinLength
 }
 
-func HashPassword(ctx context.Context, password string) (string, error) {
+func Hash(ctx context.Context, password string) (string, error) {
 	salt := make([]byte, passwordSaltBytes)
 	if _, err := rand.Read(salt); err != nil {
 		return "", fmt.Errorf("auth: generate password salt: %w", err)
@@ -141,10 +142,23 @@ func (h *passwordHash) matchesLogin(ctx context.Context, password string) (bool,
 	return false, nil
 }
 
-func VerifyPassword(ctx context.Context, password string, encodedHash string) (bool, error) {
+func Verify(ctx context.Context, password string, encodedHash string) (bool, error) {
 	hash, err := parsePasswordHash(encodedHash)
 	if err != nil {
 		return false, err
 	}
 	return hash.matchesProfile(ctx, password, hash.profile)
+}
+
+// Unknown users take the same failed-login hash path as known users.
+func VerifyLogin(ctx context.Context, raw, encoded string, found bool) (bool, error) {
+	var hash passwordHash
+	if found {
+		parsed, err := parsePasswordHash(encoded)
+		if err != nil {
+			return false, err
+		}
+		hash = parsed
+	}
+	return hash.matchesLogin(ctx, raw)
 }

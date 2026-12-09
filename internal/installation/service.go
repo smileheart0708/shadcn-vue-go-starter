@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net"
 	"net/url"
 	"strconv"
@@ -74,8 +73,7 @@ type Options struct {
 	SelectionStore SelectionRepository
 	// PrepareRuntime runs after migrations and before the runtime is saved or
 	// published. Returning an error closes the runtime and aborts the operation.
-	PrepareRuntime func(ctx context.Context, runtime *database.Runtime) error
-	Publish        func(*database.Runtime)
+	PrepareRuntime func(ctx context.Context, runtime *database.Runtime) (publish func(context.Context), err error)
 }
 
 type Service struct {
@@ -90,11 +88,12 @@ type Service struct {
 
 	dataDir        string
 	selectionStore SelectionRepository
-	prepareRuntime func(ctx context.Context, runtime *database.Runtime) error
-	publish        func(*database.Runtime)
+	prepareRuntime func(context.Context, *database.Runtime) (func(context.Context), error)
+	publish        func(context.Context)
 
-	runtime     *database.Runtime
-	setup       *setup.Service
+	runtime *database.Runtime
+	closed  bool
+
 	selection   database.Selection
 	phase       Phase
 	ownerUserID *int64
@@ -112,7 +111,6 @@ func New(ctx context.Context, options Options) (*Service, error) {
 		dataDir:        options.DataDir,
 		selectionStore: options.SelectionStore,
 		prepareRuntime: options.PrepareRuntime,
-		publish:        options.Publish,
 	}
 	selection, configured, err := options.SelectionStore.Load()
 	if err != nil {
@@ -133,22 +131,18 @@ func New(ctx context.Context, options Options) (*Service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("installation: open selected database: %w", err)
 	}
-	if prepareErr := service.prepare(ctx, runtime); prepareErr != nil {
+	publish, prepareErr := service.prepare(ctx, runtime)
+	if prepareErr != nil {
 		return nil, closeRuntimeAfterFailure(runtime, prepareErr)
 	}
-	service.activate(runtime, selection, setup.NewService(runtime.Store))
+	service.activate(runtime, selection, publish)
 
-	state, err := service.setup.GetState(ctx)
+	state, err := runtime.Store.GetState(ctx)
 	if err != nil {
-		service.closeRuntime()
-		return nil, fmt.Errorf("installation: read setup state: %w", err)
+		return nil, closeRuntimeAfterFailure(runtime, fmt.Errorf("installation: read setup state: %w", err))
 	}
-	service.ownerUserID = state.OwnerUserID
-	service.completedAt = state.SetupCompletedAt
 	if state.SetupCompleted {
-		service.phase = PhaseCompleted
-	} else {
-		service.phase = PhaseFinalizationRequired
+		service.publishCompleted(ctx, state.OwnerUserID, state.SetupCompletedAt)
 	}
 	return service, nil
 }
@@ -159,24 +153,22 @@ func (s *Service) State() State {
 	return s.publicState()
 }
 
-func (s *Service) Runtime() *database.Runtime {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.runtime
-}
-
 func (s *Service) Complete(ctx context.Context, input CompleteInput) (State, error) {
 	s.completeMu.Lock()
 	defer s.completeMu.Unlock()
 
 	s.mu.Lock()
 	phase := s.phase
+	closed := s.closed
 	s.mu.Unlock()
+	if closed {
+		return State{}, errors.New("installation: service closed")
+	}
 
 	if phase == PhaseCompleted {
 		return State{}, setup.ErrAlreadyCompleted
 	}
-	username, password, err := setup.ValidateInitialOwner(input.Username, input.Password)
+	owner, err := setup.PrepareOwner(ctx, input.Username, input.Password)
 	if err != nil {
 		return State{}, err
 	}
@@ -184,46 +176,36 @@ func (s *Service) Complete(ctx context.Context, input CompleteInput) (State, err
 		return State{}, configErr
 	}
 
-	s.mu.Lock()
-	setupService := s.setup
-	s.mu.Unlock()
-	if setupService == nil {
-		return State{}, errors.New("installation: setup service is unavailable")
+	// completeMu keeps the selected database alive through commit and publication.
+	completed, err := s.runtime.Store.CompleteInitialOwner(ctx, owner)
+	if err != nil {
+		// The database may have committed even if its acknowledgement was lost.
+		// Read durable state before leaving this process in setup-only mode.
+		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		persisted, readErr := s.runtime.Store.GetState(readCtx)
+		if readErr != nil {
+			return State{}, fmt.Errorf("installation: confirm owner transaction after %w: %w", err, readErr)
+		}
+		if persisted.SetupCompleted {
+			s.publishCompleted(context.WithoutCancel(ctx), persisted.OwnerUserID, persisted.SetupCompletedAt)
+		}
+		return State{}, err
 	}
+	return s.publishCompleted(context.WithoutCancel(ctx), &completed.OwnerID, &completed.CompletedAt), nil
+}
 
-	owner, completeErr := setupService.Complete(ctx, setup.CompleteSetupInput{
-		Username: username,
-		Password: password,
-	})
-	if completeErr != nil {
-		return State{}, completeErr
+func (s *Service) publishCompleted(ctx context.Context, ownerID *int64, completedAt *time.Time) State {
+	// A committed owner must activate the API even if the setup request disconnects.
+	if s.publish != nil {
+		s.publish(ctx)
 	}
-
-	completedAt := time.Now().UTC()
-
-	s.mu.Lock()
-	s.ownerUserID = &owner.ID
-	s.completedAt = &completedAt
-	s.phase = PhaseCompleted
-	runtime := s.runtime
-	publish := s.publish
-	s.mu.Unlock()
-
-	// Publish before the follow-up read: once the owner transaction committed, a
-	// transient read error must not leave the process in setup-only mode.
-	if publish != nil {
-		publish(runtime)
-	}
-	if state, stateErr := setupService.GetState(ctx); stateErr == nil {
-		s.mu.Lock()
-		s.ownerUserID = state.OwnerUserID
-		s.completedAt = state.SetupCompletedAt
-		s.mu.Unlock()
-	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.publicState(), nil
+	s.ownerUserID = ownerID
+	s.completedAt = completedAt
+	s.phase = PhaseCompleted
+	return s.publicState()
 }
 
 func (s *Service) configureDatabase(ctx context.Context, input *DatabaseInput) error {
@@ -259,7 +241,8 @@ func (s *Service) configureDatabase(ctx context.Context, input *DatabaseInput) e
 	if openErr != nil {
 		return mapSetupOpenError(openErr)
 	}
-	if prepareErr := s.prepare(ctx, runtime); prepareErr != nil {
+	publish, prepareErr := s.prepare(ctx, runtime)
+	if prepareErr != nil {
 		return closeRuntimeAfterFailure(runtime, prepareErr)
 	}
 	// SQLite is derived from DataDir and carries no credentials, so it needs no
@@ -269,7 +252,7 @@ func (s *Service) configureDatabase(ctx context.Context, input *DatabaseInput) e
 			return closeRuntimeAfterFailure(runtime, fmt.Errorf("installation: save database selection: %w", saveErr))
 		}
 	}
-	s.activate(runtime, selection, setup.NewService(runtime.Store))
+	s.activate(runtime, selection, publish)
 	return nil
 }
 
@@ -281,31 +264,39 @@ func (s *Service) Close() error {
 	defer s.completeMu.Unlock()
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.closeRuntimeLocked()
+	runtime := s.runtime
+	s.closed = true
+	s.runtime = nil
+	s.publish = nil
+	s.mu.Unlock()
+	if runtime != nil {
+		return runtime.Close()
+	}
+	return nil
 }
 
 // activate publishes a freshly opened runtime. It takes mu itself: callers hold completeMu (or
 // are the single-threaded constructor), never mu, so the state swap stays atomic for readers
 // and a concurrent State() sees either the old phase or the new one, never a torn pair.
-func (s *Service) activate(runtime *database.Runtime, selection database.Selection, setupService *setup.Service) {
+func (s *Service) activate(runtime *database.Runtime, selection database.Selection, publish func(context.Context)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	s.runtime = runtime
 	s.selection = selection
-	s.setup = setupService
+	s.publish = publish
 	s.phase = PhaseFinalizationRequired
 }
 
-func (s *Service) prepare(ctx context.Context, runtime *database.Runtime) error {
+func (s *Service) prepare(ctx context.Context, runtime *database.Runtime) (func(context.Context), error) {
 	if s.prepareRuntime == nil {
-		return nil
+		return nil, nil
 	}
-	if err := s.prepareRuntime(ctx, runtime); err != nil {
-		return fmt.Errorf("installation: prepare runtime: %w", err)
+	publish, err := s.prepareRuntime(ctx, runtime)
+	if err != nil {
+		return nil, fmt.Errorf("installation: prepare runtime: %w", err)
 	}
-	return nil
+	return publish, nil
 }
 
 // closeRuntimeAfterFailure keeps the original failure primary while still
@@ -327,22 +318,6 @@ func (s *Service) publicState() State {
 		state.DatabaseDriver = s.selection.Driver
 	}
 	return state
-}
-
-func (s *Service) closeRuntime() {
-	if err := s.closeRuntimeLocked(); err != nil {
-		slog.Error("failed to close installation database", "error", err)
-	}
-}
-
-func (s *Service) closeRuntimeLocked() error {
-	if s.runtime == nil {
-		return nil
-	}
-	runtime := s.runtime
-	s.runtime = nil
-	s.setup = nil
-	return runtime.Close()
 }
 
 func (s *Service) selectionFromInput(input DatabaseInput) (database.Selection, error) {

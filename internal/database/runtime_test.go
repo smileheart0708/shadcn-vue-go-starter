@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"main/internal/accountpolicies"
+	"main/internal/account"
 	"main/internal/auth"
-	"main/internal/identity"
+	"main/internal/authorization"
 	"main/internal/setup"
 )
 
@@ -36,36 +36,40 @@ func TestRuntimeKeepsDomainWritesAtomic(t *testing.T) {
 	runtime := openTestRuntime(t)
 	store := runtime.Store
 	ctx := context.Background()
-	setupService := setup.NewService(store)
-	policiesService := accountpolicies.NewService(store)
-	identityService := identity.NewService(store)
 
-	owner, err := setupService.Complete(ctx, setup.CompleteSetupInput{
-		Username: "owner",
-		Password: "owner1234",
-	})
+	accounts := account.NewService(store, nil)
+
+	input, err := setup.PrepareOwner(ctx, "owner", "owner1234")
 	if err != nil {
-		t.Fatalf("complete setup: %v", err)
+		t.Fatal(err)
 	}
-	state, err := setupService.GetState(ctx)
+	completed, err := store.CompleteInitialOwner(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := store.GetUserByID(ctx, completed.OwnerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.GetState(ctx)
 	if err != nil {
 		t.Fatalf("get setup state: %v", err)
 	}
 	if !state.SetupCompleted || state.OwnerUserID == nil || *state.OwnerUserID != owner.ID {
 		t.Fatalf("unexpected completed state: %+v", state)
 	}
-	if _, err := setupService.Complete(ctx, setup.CompleteSetupInput{Username: "other", Password: "other1234"}); !errors.Is(err, setup.ErrAlreadyCompleted) {
+	if _, err := store.CompleteInitialOwner(ctx, input); !errors.Is(err, setup.ErrAlreadyCompleted) {
 		t.Fatalf("second setup error = %v, want ErrAlreadyCompleted", err)
 	}
 
 	enabled := true
-	if _, err := policiesService.Update(ctx, accountpolicies.UpdateInput{PublicRegistrationEnabled: &enabled}); err != nil {
+	if _, err := accounts.UpdatePolicies(ctx, account.PolicyUpdate{PublicRegistrationEnabled: &enabled}); err != nil {
 		t.Fatalf("enable registration: %v", err)
 	}
-	if _, err := policiesService.Update(ctx, accountpolicies.UpdateInput{SelfServiceAccountDeletionEnabled: &enabled}); err != nil {
+	if _, err := accounts.UpdatePolicies(ctx, account.PolicyUpdate{SelfServiceAccountDeletionEnabled: &enabled}); err != nil {
 		t.Fatalf("enable self-service deletion: %v", err)
 	}
-	policies, err := policiesService.Get(ctx)
+	policies, err := accounts.GetPolicies(ctx)
 	if err != nil {
 		t.Fatalf("get policies: %v", err)
 	}
@@ -73,19 +77,19 @@ func TestRuntimeKeepsDomainWritesAtomic(t *testing.T) {
 		t.Fatalf("partial policy updates lost a field: %+v", policies)
 	}
 
-	user, err := identityService.CreateUser(ctx, identity.CreateUserParams{
+	user, err := store.CreateUser(ctx, account.CreateUserParams{
 		Username:     "member",
 		PasswordHash: "hash",
-		Role:         identity.RoleUser,
+		Role:         authorization.RoleUser,
 	})
 	if err != nil {
 		t.Fatalf("create member: %v", err)
 	}
-	if _, err := identityService.CreateUser(ctx, identity.CreateUserParams{
+	if _, err := store.CreateUser(ctx, account.CreateUserParams{
 		Username:     "member",
 		PasswordHash: "hash",
-		Role:         identity.RoleUser,
-	}); !errors.Is(err, identity.ErrUsernameTaken) {
+		Role:         authorization.RoleUser,
+	}); !errors.Is(err, account.ErrUsernameTaken) {
 		t.Fatalf("duplicate user error = %v, want ErrUsernameTaken", err)
 	}
 
@@ -101,7 +105,7 @@ func TestRuntimeKeepsDomainWritesAtomic(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("create disable session: %v", err)
 	}
-	if _, err := identityService.SetUserStatus(ctx, user.ID, identity.StatusDisabled); err != nil {
+	if _, err := accounts.SetManagedUserEnabled(ctx, owner, user.ID, false); err != nil {
 		t.Fatalf("disable user: %v", err)
 	}
 	disabledSession, err := store.GetSession(ctx, "disable-session")
@@ -112,10 +116,10 @@ func TestRuntimeKeepsDomainWritesAtomic(t *testing.T) {
 		t.Fatal("expected disabling the user to revoke active sessions")
 	}
 
-	passwordUser, err := identityService.CreateUser(ctx, identity.CreateUserParams{
+	passwordUser, err := store.CreateUser(ctx, account.CreateUserParams{
 		Username:     "password-user",
 		PasswordHash: "old-hash",
-		Role:         identity.RoleUser,
+		Role:         authorization.RoleUser,
 	})
 	if err != nil {
 		t.Fatalf("create password user: %v", err)
@@ -131,14 +135,14 @@ func TestRuntimeKeepsDomainWritesAtomic(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("create password session: %v", err)
 	}
-	before, err := identityService.GetAuthRecordByID(ctx, passwordUser.ID)
+	before, err := store.GetAuthRecordByID(ctx, passwordUser.ID)
 	if err != nil {
 		t.Fatalf("get password user before update: %v", err)
 	}
 	if err := store.UpdatePasswordAndRevokeSessions(ctx, passwordUser.ID, "new-hash", now); err != nil {
 		t.Fatalf("update password and revoke sessions: %v", err)
 	}
-	after, err := identityService.GetAuthRecordByID(ctx, passwordUser.ID)
+	after, err := store.GetAuthRecordByID(ctx, passwordUser.ID)
 	if err != nil {
 		t.Fatalf("get password user after update: %v", err)
 	}

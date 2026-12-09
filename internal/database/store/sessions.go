@@ -9,15 +9,35 @@ import (
 	"time"
 
 	"github.com/uptrace/bun"
+	"main/internal/account"
 	"main/internal/auth"
-	"main/internal/identity"
 )
 
 func (s *Store) CreateSession(ctx context.Context, session auth.Session) error {
-	if _, insertErr := s.db.NewInsert().Model(sessionFromDomain(session)).Exec(ctx); insertErr != nil {
+	return insertSession(ctx, s.db, session)
+}
+
+func insertSession(ctx context.Context, db bun.IDB, session auth.Session) error {
+	if _, insertErr := db.NewInsert().Model(sessionFromDomain(session)).Exec(ctx); insertErr != nil {
 		return fmt.Errorf("auth: insert refresh session: %w", insertErr)
 	}
 	return nil
+}
+
+// RegisterUser commits credentials and the first session together. The issuer signs
+// for the generated user ID and must perform no database I/O inside this transaction.
+func (s *Store) RegisterUser(ctx context.Context, params account.CreateUserParams, issue func(account.User) (auth.Session, error)) error {
+	return s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		user, err := s.insertUser(ctx, tx, params)
+		if err != nil {
+			return err
+		}
+		session, err := issue(user)
+		if err != nil {
+			return err
+		}
+		return insertSession(ctx, tx, session)
+	})
 }
 
 func (s *Store) GetSession(ctx context.Context, sessionID string) (auth.Session, error) {
@@ -95,7 +115,7 @@ func (s *Store) UpdatePasswordAndRevokeSessions(ctx context.Context, userID int6
 		if credentialAffected == 0 {
 			// The caller just read this user's credential, so zero rows means it vanished
 			// mid-flight. Report not-found instead of claiming the password changed.
-			return identity.ErrUserNotFound
+			return account.ErrUserNotFound
 		}
 		versionResult, versionErr := tx.NewUpdate().
 			Model((*userRow)(nil)).
@@ -111,7 +131,7 @@ func (s *Store) UpdatePasswordAndRevokeSessions(ctx context.Context, userID int6
 			return fmt.Errorf("auth: inspect security version update: %w", versionRowsErr)
 		}
 		if versionAffected == 0 {
-			return identity.ErrUserNotFound
+			return account.ErrUserNotFound
 		}
 		if revokeErr := revokeActiveSessions(ctx, tx, userID, "password_changed", changedAt); revokeErr != nil {
 			return fmt.Errorf("auth: revoke sessions after password change: %w", revokeErr)

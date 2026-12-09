@@ -9,21 +9,15 @@ import (
 	"testing"
 	"time"
 
+	"main/internal/account"
 	"main/internal/auth"
 	"main/internal/authorization"
-	"main/internal/identity"
 )
 
-type missingBearerAuthService struct{}
-
-func (missingBearerAuthService) AuthenticateRequest(context.Context, string) (auth.Actor, error) {
-	return auth.Actor{}, errors.Join(errors.New("wrapped"), auth.ErrMissingBearerToken)
-}
-
-func TestRequireAuthRecognizesWrappedMissingBearerToken(t *testing.T) {
+func TestRequireAuthRejectsMissingBearerToken(t *testing.T) {
 	t.Parallel()
 
-	handler := RequireAuth(missingBearerAuthService{})(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	handler := RequireAuth(nil)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Fatal("next handler should not be called")
 	}))
 
@@ -50,7 +44,9 @@ func TestRequireAuthMapsInfrastructureErrorsToInternalError(t *testing.T) {
 	}))
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/auth/me", nil))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/auth/me", nil)
+	req.Header.Set("Authorization", "Bearer valid")
+	handler.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("expected status %d, got %d", http.StatusInternalServerError, rec.Code)
@@ -68,7 +64,9 @@ func TestRequireAuthMapsInvalidTokenToUnauthorized(t *testing.T) {
 	}))
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/auth/me", nil))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/auth/me", nil)
+	req.Header.Set("Authorization", "Bearer valid")
+	handler.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected status %d, got %d", http.StatusUnauthorized, rec.Code)
@@ -81,17 +79,19 @@ func TestRequireAuthAcceptsAuthenticatedActor(t *testing.T) {
 
 	authenticator := staticAuthenticator{actor: auth.Actor{
 		Principal: auth.Principal{UserID: 1, SessionID: "session", SecurityVersion: 1},
-		User:      identity.User{ID: 1, Username: "owner", Role: identity.RoleOwner, Status: identity.StatusActive, CreatedAt: time.Now(), UpdatedAt: time.Now()},
+		User:      account.User{ID: 1, Username: "owner", Role: authorization.RoleOwner, Status: account.StatusActive, CreatedAt: time.Now(), UpdatedAt: time.Now()},
 	}}
 	handler := RequireAuth(authenticator)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := auth.ActorFromContext(r.Context()); !ok {
+		if _, ok := actorFromContext(r.Context()); !ok {
 			t.Fatal("expected actor in context")
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+	req.Header.Set("Authorization", "Bearer valid")
+	handler.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("expected status %d, got %d", http.StatusNoContent, rec.Code)
@@ -122,7 +122,9 @@ func TestChainAppliesMiddlewaresInDeclaredOrder(t *testing.T) {
 	)
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+	req.Header.Set("Authorization", "Bearer valid")
+	handler.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("expected status %d, got %d", http.StatusNoContent, rec.Code)
@@ -144,9 +146,9 @@ func TestRequireCapabilityGatesOnGrantedCapabilities(t *testing.T) {
 
 	actor := auth.Actor{
 		UserID: 7, SessionID: "session", SecurityVersion: 1,
-		User: identity.User{ID: 7, Username: "member", Role: identity.RoleUser, Status: identity.StatusActive},
+		User: account.User{ID: 7, Username: "member", Role: authorization.RoleUser, Status: account.StatusActive},
 		Authorization: authorization.ViewerAuthorization{
-			Role:         identity.RoleUser,
+			Role:         authorization.RoleUser,
 			Capabilities: []authorization.Capability{authorization.CapabilityAccountDeleteSelf},
 		},
 	}
@@ -162,7 +164,9 @@ func TestRequireCapabilityGatesOnGrantedCapabilities(t *testing.T) {
 	)
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/management/users", nil))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/management/users", nil)
+	req.Header.Set("Authorization", "Bearer valid")
+	handler.ServeHTTP(rec, req)
 
 	if reached {
 		t.Fatal("expected the guarded handler to be skipped")
@@ -186,7 +190,7 @@ func TestRequireCapabilityGatesOnGrantedCapabilities(t *testing.T) {
 	)
 
 	allowedRec := httptest.NewRecorder()
-	allowedHandler.ServeHTTP(allowedRec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/management/users", nil))
+	allowedHandler.ServeHTTP(allowedRec, req)
 	if allowedRec.Code != http.StatusNoContent {
 		t.Fatalf("expected status %d, got %d", http.StatusNoContent, allowedRec.Code)
 	}
@@ -196,7 +200,7 @@ type failingAuthenticator struct {
 	err error
 }
 
-func (f failingAuthenticator) AuthenticateRequest(context.Context, string) (auth.Actor, error) {
+func (f failingAuthenticator) Authenticate(context.Context, string) (auth.Actor, error) {
 	return auth.Actor{}, f.err
 }
 
@@ -204,6 +208,6 @@ type staticAuthenticator struct {
 	actor auth.Actor
 }
 
-func (s staticAuthenticator) AuthenticateRequest(context.Context, string) (auth.Actor, error) {
+func (s staticAuthenticator) Authenticate(context.Context, string) (auth.Actor, error) {
 	return s.actor, nil
 }

@@ -1,4 +1,4 @@
-package auth
+package httpapi
 
 import (
 	"net/http"
@@ -11,20 +11,19 @@ func TestSetRefreshCookieAppliesSecurityAttributes(t *testing.T) {
 	t.Parallel()
 
 	service := newCookieTestService()
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://example.test/api/auth/login", nil)
 	rec := httptest.NewRecorder()
 
-	service.SetRefreshCookie(rec, req, "refresh-value")
+	service.set(rec, "refresh-value")
 
-	cookie := findCookie(t, rec.Result().Cookies(), "refresh_token")
+	cookie := findCookie(rec.Result().Cookies(), "refresh_token")
 	if cookie.Value != "refresh-value" {
 		t.Fatalf("expected cookie value %q, got %q", "refresh-value", cookie.Value)
 	}
 	if cookie.Path != RefreshCookiePath {
 		t.Fatalf("expected cookie path %q, got %q", RefreshCookiePath, cookie.Path)
 	}
-	if cookie.MaxAge != int(service.refreshAbsoluteTTL.Seconds()) {
-		t.Fatalf("expected max age %d, got %d", int(service.refreshAbsoluteTTL.Seconds()), cookie.MaxAge)
+	if cookie.MaxAge != service.maxAge {
+		t.Fatalf("expected max age %d, got %d", service.maxAge, cookie.MaxAge)
 	}
 	assertRefreshCookieSecurity(t, cookie)
 }
@@ -33,12 +32,11 @@ func TestClearRefreshCookieAppliesExpiredSecurityAttributes(t *testing.T) {
 	t.Parallel()
 
 	service := newCookieTestService()
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://example.test/api/auth/logout", nil)
 	rec := httptest.NewRecorder()
 
-	service.ClearRefreshCookie(rec, req)
+	service.clear(rec)
 
-	cookie := findCookie(t, rec.Result().Cookies(), "refresh_token")
+	cookie := findCookie(rec.Result().Cookies(), "refresh_token")
 	if cookie.Value != "" {
 		t.Fatalf("expected empty cookie value, got %q", cookie.Value)
 	}
@@ -48,23 +46,8 @@ func TestClearRefreshCookieAppliesExpiredSecurityAttributes(t *testing.T) {
 	assertRefreshCookieSecurity(t, cookie)
 }
 
-func newCookieTestService() *Service {
-	return &Service{
-		refreshCookieName:  "refresh_token",
-		refreshAbsoluteTTL: 30 * time.Second,
-	}
-}
-
-func findCookie(t *testing.T, cookies []*http.Cookie, name string) *http.Cookie {
-	t.Helper()
-
-	for _, cookie := range cookies {
-		if cookie.Name == name {
-			return cookie
-		}
-	}
-	t.Fatalf("cookie %q not found", name)
-	return nil
+func newCookieTestService() RefreshCookie {
+	return NewRefreshCookie("refresh_token", nil, 30*time.Second)
 }
 
 func assertRefreshCookieSecurity(t *testing.T, cookie *http.Cookie) {

@@ -6,10 +6,11 @@ import (
 	"log/slog"
 	"net/http"
 
+	"main/internal/account"
 	"main/internal/auth"
 	"main/internal/avatar"
-	"main/internal/identity"
 	"main/internal/installation"
+	"main/internal/password"
 	"main/internal/setup"
 )
 
@@ -118,14 +119,16 @@ type errorMapping struct {
 // twice: the endpoint uses writeOwnAccountError, the single documented exception. That
 // keeps this table free of "this code, except there" entries.
 var domainErrorMappings = []errorMapping{
-	{identity.ErrUsernameRequired, CodeUsernameRequired},
-	{identity.ErrUsernameInvalid, CodeUsernameInvalid},
-	{identity.ErrUsernameTaken, CodeUsernameTaken},
-	{identity.ErrEmailInvalid, CodeEmailInvalid},
-	{identity.ErrEmailTaken, CodeEmailTaken},
-	{identity.ErrUserNotFound, CodeUserNotFound},
-	{auth.ErrPasswordTooShort, CodePasswordTooShort},
-	{auth.ErrPasswordHashBusy, CodeAuthBusy},
+	{account.ErrUsernameRequired, CodeUsernameRequired},
+	{account.ErrUsernameInvalid, CodeUsernameInvalid},
+	{account.ErrUsernameTaken, CodeUsernameTaken},
+	{account.ErrEmailInvalid, CodeEmailInvalid},
+	{account.ErrEmailTaken, CodeEmailTaken},
+	{account.ErrUserNotFound, CodeUserNotFound},
+	{account.ErrManagementForbidden, CodeForbidden},
+	{account.ErrDeleteForbidden, CodeAccountDeleteForbidden},
+	{password.ErrTooShort, CodePasswordTooShort},
+	{password.ErrBusy, CodeAuthBusy},
 	{auth.ErrCurrentPasswordInvalid, CodeCurrentPasswordInvalid},
 	{auth.ErrInvalidCredentials, CodeInvalidCredentials},
 	{auth.ErrAccountDisabled, CodeAccountDisabled},
@@ -172,7 +175,7 @@ func writeDomainError(w http.ResponseWriter, r *http.Request, err error) {
 // Management endpoints keep the table's 404 because for them the target really is a
 // separate resource.
 func writeOwnAccountError(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, identity.ErrUserNotFound) {
+	if errors.Is(err, account.ErrUserNotFound) {
 		writeError(w, r, CodeUnauthorized, err)
 		return
 	}

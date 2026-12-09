@@ -4,9 +4,8 @@ import (
 	"time"
 
 	"github.com/uptrace/bun"
-	"main/internal/accountpolicies"
+	"main/internal/account"
 	"main/internal/auth"
-	"main/internal/identity"
 	"main/internal/setup"
 )
 
@@ -120,8 +119,8 @@ func unixTime(seconds int64) time.Time {
 	return time.Unix(seconds, 0).UTC()
 }
 
-func (f userFields) toDomain() identity.User {
-	return identity.User{
+func (f userFields) toDomain() account.User {
+	return account.User{
 		ID:              f.ID,
 		Username:        f.Username,
 		Email:           f.Email,
@@ -134,14 +133,14 @@ func (f userFields) toDomain() identity.User {
 	}
 }
 
-func (r userRow) toDomain() identity.User {
+func (r userRow) toDomain() account.User {
 	user := r.userFields.toDomain()
 	user.LastActiveAt = unixTimePtr(r.LastActiveAt)
 	return user
 }
 
-func (r authRecordRow) toDomain() identity.AuthRecord {
-	return identity.AuthRecord{
+func (r authRecordRow) toDomain() account.AuthRecord {
+	return account.AuthRecord{
 		User:              r.userFields.toDomain(),
 		PasswordHash:      r.PasswordHash,
 		PasswordChangedAt: unixTimePtr(r.PasswordChangedAt),
@@ -196,8 +195,8 @@ func (r installStateRow) toDomain() setup.State {
 	}
 }
 
-func (r accountPoliciesRow) toDomain() accountpolicies.Policies {
-	return accountpolicies.Policies{
+func (r accountPoliciesRow) toDomain() account.Policies {
+	return account.Policies{
 		PublicRegistrationEnabled:         r.PublicRegistrationEnabled,
 		SelfServiceAccountDeletionEnabled: r.SelfServiceAccountDeletionEnabled,
 	}

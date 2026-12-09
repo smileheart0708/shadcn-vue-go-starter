@@ -8,7 +8,8 @@ import (
 	"time"
 
 	"github.com/uptrace/bun"
-	"main/internal/identity"
+	"main/internal/account"
+	"main/internal/authorization"
 	"main/internal/setup"
 )
 
@@ -26,8 +27,8 @@ func (s *Store) GetState(ctx context.Context) (setup.State, error) {
 
 // CompleteInitialOwner owns the transaction that creates the owner, stores the
 // credential and marks the installation complete.
-func (s *Store) CompleteInitialOwner(ctx context.Context, owner setup.InitialOwner) (identity.User, error) {
-	var created identity.User
+func (s *Store) CompleteInitialOwner(ctx context.Context, owner setup.InitialOwner) (setup.Completion, error) {
+	var completed setup.Completion
 	err := s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		state := new(installStateRow)
 		if stateErr := tx.NewSelect().
@@ -41,28 +42,11 @@ func (s *Store) CompleteInitialOwner(ctx context.Context, owner setup.InitialOwn
 			return setup.ErrAlreadyCompleted
 		}
 
-		now := time.Now().UTC()
-		user := &userRow{
-			Username:        owner.Username,
-			Status:          identity.StatusActive,
-			Role:            identity.RoleOwner,
-			SecurityVersion: 1,
-			CreatedAt:       unixSeconds(now),
-			UpdatedAt:       unixSeconds(now),
+		user, err := s.insertUser(ctx, tx, account.CreateUserParams{Username: owner.Username, PasswordHash: owner.PasswordHash, Role: authorization.RoleOwner})
+		if err != nil {
+			return err
 		}
-		if _, insertErr := tx.NewInsert().Model(user).Returning("id").Exec(ctx); insertErr != nil {
-			return s.identityWriteError(insertErr)
-		}
-		credential := &credentialRow{
-			UserID:            user.ID,
-			PasswordHash:      owner.PasswordHash,
-			PasswordChangedAt: unixTimeToPtr(&now),
-			CreatedAt:         unixSeconds(now),
-			UpdatedAt:         unixSeconds(now),
-		}
-		if _, credentialErr := tx.NewInsert().Model(credential).Exec(ctx); credentialErr != nil {
-			return fmt.Errorf("setup: insert owner credential: %w", credentialErr)
-		}
+		now := time.Now().UTC().Truncate(time.Second)
 		result, stateErr := tx.NewUpdate().
 			Model((*installStateRow)(nil)).
 			Set("setup_completed = ?", true).
@@ -82,18 +66,14 @@ func (s *Store) CompleteInitialOwner(ctx context.Context, owner setup.InitialOwn
 			return setup.ErrAlreadyCompleted
 		}
 
-		loaded, getErr := s.getUser(ctx, tx, user.ID)
-		if getErr != nil {
-			return getErr
-		}
-		created = loaded
+		completed = setup.Completion{OwnerID: user.ID, CompletedAt: now}
 		return nil
 	})
 	if err != nil {
-		if errors.Is(err, identity.ErrOwnerAlreadyExists) {
-			return identity.User{}, setup.ErrAlreadyCompleted
+		if errors.Is(err, account.ErrOwnerAlreadyExists) {
+			return setup.Completion{}, setup.ErrAlreadyCompleted
 		}
-		return identity.User{}, err
+		return setup.Completion{}, err
 	}
-	return created, nil
+	return completed, nil
 }

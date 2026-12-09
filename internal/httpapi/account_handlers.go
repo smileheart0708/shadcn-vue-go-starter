@@ -7,9 +7,11 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
-	"main/internal/authorization"
+	"main/internal/auth"
 	"main/internal/avatar"
 )
 
@@ -25,6 +27,10 @@ type updateProfileRequest struct {
 	Email    *string `json:"email"`
 }
 
+type passwordChangedResponse struct {
+	PasswordChanged bool `json:"passwordChanged"`
+}
+
 type changePasswordRequest struct {
 	CurrentPassword string `json:"currentPassword"`
 	NewPassword     string `json:"newPassword"`
@@ -35,7 +41,7 @@ type deleteAccountResponse struct {
 }
 
 func (api *API) updateProfileHandler(w http.ResponseWriter, r *http.Request) {
-	actor, ok := api.requireActor(w, r)
+	actor, ok := requireActor(w, r)
 	if !ok {
 		return
 	}
@@ -46,22 +52,17 @@ func (api *API) updateProfileHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updated, err := api.identities.UpdateProfile(r.Context(), actor.User.ID, payload.Username, payload.Email)
+	updated, err := api.accounts.UpdateProfile(r.Context(), actor.User.ID, payload.Username, payload.Email)
 	if err != nil {
 		writeOwnAccountError(w, r, err)
 		return
 	}
 
-	viewer, err := api.auth.BuildViewer(r.Context(), updated.ID)
-	if err != nil {
-		writeError(w, r, CodeInternalError, err)
-		return
-	}
-	writeSuccessJSON(w, http.StatusOK, api.toViewerResponse(viewer))
+	writeSuccessJSON(w, http.StatusOK, toViewerResponse(auth.Viewer{User: updated, Authorization: actor.Authorization}))
 }
 
 func (api *API) updateAvatarHandler(w http.ResponseWriter, r *http.Request) {
-	actor, ok := api.requireActor(w, r)
+	actor, ok := requireActor(w, r)
 	if !ok {
 		return
 	}
@@ -72,30 +73,12 @@ func (api *API) updateAvatarHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	avatarFileName, err := api.avatars.Save(data)
+	updated, err := api.accounts.ReplaceAvatar(r.Context(), actor.User.ID, data)
 	if err != nil {
-		writeDomainError(w, r, err)
-		return
-	}
-
-	updated, err := api.identities.UpdateAvatar(r.Context(), actor.User.ID, &avatarFileName)
-	if err != nil {
-		// The row write failed, so the file just written has no owner.
-		api.removeAvatarFile(r.Context(), avatarFileName, "rollback_avatar_upload", actor.User.ID)
 		writeOwnAccountError(w, r, err)
 		return
 	}
-
-	if actor.User.AvatarPath != nil {
-		api.removeAvatarFile(r.Context(), *actor.User.AvatarPath, "replace_previous_avatar", actor.User.ID)
-	}
-
-	viewer, err := api.auth.BuildViewer(r.Context(), updated.ID)
-	if err != nil {
-		writeError(w, r, CodeInternalError, err)
-		return
-	}
-	writeSuccessJSON(w, http.StatusOK, api.toViewerResponse(viewer))
+	writeSuccessJSON(w, http.StatusOK, toViewerResponse(auth.Viewer{User: updated, Authorization: actor.Authorization}))
 }
 
 // readAvatarUpload returns the uploaded bytes. Only the shape of the request is judged
@@ -138,7 +121,7 @@ func writeAvatarUploadError(w http.ResponseWriter, r *http.Request, err error) {
 }
 
 func (api *API) changePasswordHandler(w http.ResponseWriter, r *http.Request) {
-	actor, ok := api.requireActor(w, r)
+	actor, ok := requireActor(w, r)
 	if !ok {
 		return
 	}
@@ -154,37 +137,21 @@ func (api *API) changePasswordHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	api.auth.ClearRefreshCookie(w, r)
+	api.cookie.clear(w)
 	writeSuccessJSON(w, http.StatusOK, passwordChangedResponse{PasswordChanged: true})
 }
 
 func (api *API) deleteAccountHandler(w http.ResponseWriter, r *http.Request) {
-	actor, ok := api.requireActor(w, r)
+	actor, ok := requireActor(w, r)
 	if !ok {
 		return
 	}
-	// Deliberately checked here instead of via RequireCapability middleware:
-	// account.delete_self is derived from account_policies at request time, and a
-	// denial must surface CodeAccountDeleteForbidden rather than a generic 403 so
-	// the UI can explain which policy is off. Do not "unify" this into the
-	// middleware without keeping both behaviours.
-	if !api.authorization.HasCapability(actor.Authorization.Capabilities, authorization.CapabilityAccountDeleteSelf) {
-		writeError(w, r, CodeAccountDeleteForbidden)
-		return
-	}
-
-	if err := api.identities.DeleteUser(r.Context(), actor.User.ID); err != nil {
-		// The row disappeared between the capability check and the delete: the session
-		// lost its user either way.
+	if err := api.accounts.DeleteSelf(r.Context(), actor.User.ID, actor.Authorization); err != nil {
 		writeOwnAccountError(w, r, err)
 		return
 	}
 
-	if actor.User.AvatarPath != nil {
-		api.removeAvatarFile(r.Context(), *actor.User.AvatarPath, "delete_account_avatar_cleanup", actor.User.ID)
-	}
-
-	api.auth.ClearRefreshCookie(w, r)
+	api.cookie.clear(w)
 	writeSuccessJSON(w, http.StatusOK, deleteAccountResponse{Deleted: true})
 }
 
@@ -232,25 +199,20 @@ func (api *API) avatarHandler(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, info.Name(), info.ModTime(), file)
 }
 
-// removeAvatarFile is best-effort: on delete and replace the row no longer references
-// the file, and on rollback the upload already failed, so an unlink error is logged
-// instead of turning into another failure. The next reconciliation collects whatever
-// is left behind.
-// shortcut: reconciliation only runs before the upload route is published, retry here
-// if that backstop is removed.
-func (api *API) removeAvatarFile(ctx context.Context, storedName string, reason string, userID int64) {
-	if storedName == "" {
-		return
-	}
-
-	if err := api.avatars.Remove(storedName); err != nil {
-		api.loggerOrDefault().WarnContext(ctx, "failed to remove avatar file", "reason", reason, "user_id", userID, "error", err)
-	}
-}
-
 func (api *API) loggerOrDefault() *slog.Logger {
 	if api != nil && api.logger != nil {
 		return api.logger
 	}
 	return slog.Default()
+}
+func toAvatarURL(avatarPath *string) *string {
+	if avatarPath == nil {
+		return nil
+	}
+	filename := filepath.Base(strings.TrimSpace(*avatarPath))
+	if filename == "" || filename == "." {
+		return nil
+	}
+	url := "/api/avatars/" + filename
+	return &url
 }

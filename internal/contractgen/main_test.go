@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"main/internal/account"
 	"main/internal/authorization"
-	"main/internal/identity"
 )
 
 // TestGeneratedModulesAreUpToDate is the drift detector. It runs as part of
@@ -59,15 +59,15 @@ func TestRenderCapabilitiesRejectsEmptyCatalog(t *testing.T) {
 func TestRenderContractRejectsEmptyCatalogs(t *testing.T) {
 	t.Parallel()
 
-	roles := []identity.Role{{Key: identity.RoleOwner, Rank: 100}}
-	statuses := []string{identity.StatusActive}
-	actions := []identity.ManagedUserAction{identity.ManagedUserActionUpdate}
+	roles := []authorization.Role{{Key: authorization.RoleOwner, Rank: 100}}
+	statuses := []string{account.StatusActive}
+	actions := []account.ManagedUserAction{account.ManagedUserActionUpdate}
 
 	tests := []struct {
 		name     string
-		roles    []identity.Role
+		roles    []authorization.Role
 		statuses []string
-		actions  []identity.ManagedUserAction
+		actions  []account.ManagedUserAction
 	}{
 		{name: "no roles", roles: nil, statuses: statuses, actions: actions},
 		{name: "no statuses", roles: roles, statuses: nil, actions: actions},
@@ -97,9 +97,9 @@ func TestRenderRejectsIdentifierCollisions(t *testing.T) {
 	}
 
 	_, err = renderContract(
-		[]identity.Role{{Key: "system_admin", Rank: 100}, {Key: "system.admin", Rank: 50}},
-		[]string{identity.StatusActive},
-		[]identity.ManagedUserAction{identity.ManagedUserActionUpdate},
+		[]authorization.Role{{Key: "system_admin", Rank: 100}, {Key: "system.admin", Rank: 50}},
+		[]string{account.StatusActive},
+		[]account.ManagedUserAction{account.ManagedUserActionUpdate},
 	)
 	if err == nil {
 		t.Fatal("expected colliding role identifiers to be rejected")
@@ -116,9 +116,9 @@ func TestRenderContractKeepsDeclarationOrder(t *testing.T) {
 	t.Parallel()
 
 	payload, err := renderContract(
-		[]identity.Role{{Key: "auditor", Rank: 60}, {Key: "support", Rank: 40}},
-		[]string{identity.StatusActive, identity.StatusDisabled},
-		[]identity.ManagedUserAction{identity.ManagedUserActionUpdate},
+		[]authorization.Role{{Key: "auditor", Rank: 60}, {Key: "support", Rank: 40}},
+		[]string{account.StatusActive, account.StatusDisabled},
+		[]account.ManagedUserAction{account.ManagedUserActionUpdate},
 	)
 	if err != nil {
 		t.Fatalf("render contract: %v", err)

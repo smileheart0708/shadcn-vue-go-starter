@@ -4,28 +4,28 @@ import (
 	"fmt"
 	"strings"
 
-	"main/internal/identity"
+	"main/internal/account"
 )
 
-// identityWriteError maps a failed user write to the domain error the caller can
+// accountWriteError maps a failed user write to the domain error the caller can
 // branch on. The dialect reports the violated columns as <table>.<column>; what
-// each column means for identity stays here.
-func (s *Store) identityWriteError(err error) error {
+// each column means for accounts stays here.
+func (s *Store) accountWriteError(err error) error {
 	if err == nil {
 		return nil
 	}
 	columns, isUniqueViolation := s.dialect.UniqueViolation(err)
 	if !isUniqueViolation {
-		return fmt.Errorf("identity: write failed: %w", err)
+		return fmt.Errorf("account: write failed: %w", err)
 	}
 	switch {
 	case strings.Contains(columns, "username"):
-		return identity.ErrUsernameTaken
+		return account.ErrUsernameTaken
 	case strings.Contains(columns, "email"):
-		return identity.ErrEmailTaken
+		return account.ErrEmailTaken
 	case strings.Contains(columns, "role"):
-		return identity.ErrOwnerAlreadyExists
+		return account.ErrOwnerAlreadyExists
 	default:
-		return fmt.Errorf("identity: write failed: %w", err)
+		return fmt.Errorf("account: write failed: %w", err)
 	}
 }

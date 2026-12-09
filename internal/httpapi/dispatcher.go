@@ -1,46 +1,35 @@
 package httpapi
 
 import (
-	"io/fs"
 	"net/http"
 	"sync"
+
+	"github.com/go-chi/chi/v5"
 )
 
-// Dispatcher keeps the frontend and the setup-only API available while the
-// database is not configured, then swaps in the complete API once setup succeeds.
-// Requests already in flight keep the handler they started with.
+// Dispatcher replaces the setup-only fallback when a prepared database becomes ready.
+// In-flight requests keep the handler they started with.
 type Dispatcher struct {
-	spa      http.Handler
-	fallback http.Handler
-
-	mu  sync.RWMutex
-	api http.Handler
+	mu      sync.RWMutex
+	handler http.Handler
 }
 
-func NewDispatcher(frontendFS fs.FS, fallback http.Handler) *Dispatcher {
-	return &Dispatcher{
-		spa:      newSPAHandler(frontendFS),
-		fallback: fallback,
-	}
+func NewDispatcher() *Dispatcher {
+	r := chi.NewRouter()
+	r.Get("/api/auth/public-config", func(w http.ResponseWriter, _ *http.Request) {
+		writeSuccessJSON(w, http.StatusOK, publicAuthConfigResponse{})
+	})
+	r.NotFound(func(w http.ResponseWriter, r *http.Request) { writeError(w, r, CodeSetupRequired) })
+	return &Dispatcher{handler: r}
 }
-
-func (d *Dispatcher) Publish(api http.Handler) {
+func (d *Dispatcher) Publish(handler http.Handler) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.api = api
+	d.handler = handler
 }
-
 func (d *Dispatcher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !isAPIRequest(r.URL.Path) {
-		d.spa.ServeHTTP(w, r)
-		return
-	}
-
 	d.mu.RLock()
-	api := d.api
+	handler := d.handler
 	d.mu.RUnlock()
-	if api == nil {
-		api = d.fallback
-	}
-	api.ServeHTTP(w, r)
+	handler.ServeHTTP(w, r)
 }

@@ -3,31 +3,12 @@ package httpapi
 import (
 	"errors"
 	"net/http"
+	"time"
 
-	"main/internal/accountpolicies"
+	"main/internal/account"
 	"main/internal/auth"
-	"main/internal/installation"
+	"main/internal/authorization"
 )
-
-type installSetupRequest struct {
-	Username string                  `json:"username"`
-	Password string                  `json:"password"`
-	Database *installDatabaseRequest `json:"database"`
-}
-
-type installDatabaseRequest struct {
-	Driver     string                    `json:"driver"`
-	PostgreSQL *installPostgreSQLRequest `json:"postgresql"`
-}
-
-type installPostgreSQLRequest struct {
-	Host     string `json:"host"`
-	Port     int    `json:"port"`
-	Database string `json:"database"`
-	Username string `json:"username"`
-	Password string `json:"password"`
-	SSLMode  string `json:"sslMode"`
-}
 
 type loginRequest struct {
 	Identifier string `json:"identifier"`
@@ -44,84 +25,17 @@ type logoutResponse struct {
 	LoggedOut bool `json:"loggedOut"`
 }
 
-type passwordChangedResponse struct {
-	PasswordChanged bool `json:"passwordChanged"`
-}
-
-func (api *API) installStateHandler(w http.ResponseWriter, r *http.Request) {
-	writeSuccessJSON(w, http.StatusOK, toInstallStateResponse(api.installation.State()))
-}
-
-func (api *API) installSetupHandler(w http.ResponseWriter, r *http.Request) {
-	var payload installSetupRequest
-	if err := decodeJSON(r.Context(), w, r, &payload); err != nil {
-		writeError(w, r, CodeInvalidRequest, err)
-		return
-	}
-	state, err := api.installation.Complete(r.Context(), installation.CompleteInput{
-		Username: payload.Username,
-		Password: payload.Password,
-		Database: toInstallationDatabase(payload.Database),
-	})
-	if err != nil {
-		writeDomainError(w, r, err)
-		return
-	}
-
-	writeSuccessJSON(w, http.StatusCreated, toInstallStateResponse(state))
-}
-
-func toInstallStateResponse(state installation.State) installStateResponse {
-	var databaseDriver *string
-	if state.DatabaseDriver != "" {
-		driver := state.DatabaseDriver
-		databaseDriver = &driver
-	}
-	return installStateResponse{
-		Phase:          string(state.Phase),
-		DatabaseDriver: databaseDriver,
-		OwnerUserID:    state.OwnerUserID,
-		CompletedAt:    state.CompletedAt,
-	}
-}
-
-func toInstallationDatabase(input *installDatabaseRequest) *installation.DatabaseInput {
-	if input == nil {
-		return nil
-	}
-	databaseInput := &installation.DatabaseInput{Driver: input.Driver}
-	if input.PostgreSQL != nil {
-		databaseInput.PostgreSQL = &installation.PostgreSQLConfig{
-			Host:     input.PostgreSQL.Host,
-			Port:     input.PostgreSQL.Port,
-			Database: input.PostgreSQL.Database,
-			Username: input.PostgreSQL.Username,
-			Password: input.PostgreSQL.Password,
-			SSLMode:  input.PostgreSQL.SSLMode,
-		}
-	}
-	return databaseInput
-}
-
-// publicAuthConfigResponse is the transport shape of /api/auth/public-config. It is a
-// separate type from accountpolicies.PublicAuthConfig so the response field name cannot
-// change just because the domain field was renamed; the bootstrap handler serves the
-// same endpoint and shares this type.
 type publicAuthConfigResponse struct {
 	RegistrationEnabled bool `json:"registrationEnabled"`
 }
 
-func toPublicAuthConfigResponse(config accountpolicies.PublicAuthConfig) publicAuthConfigResponse {
-	return publicAuthConfigResponse{RegistrationEnabled: config.RegistrationEnabled}
-}
-
 func (api *API) publicAuthConfigHandler(w http.ResponseWriter, r *http.Request) {
-	config, err := api.policies.PublicAuthConfig(r.Context())
+	policies, err := api.accounts.GetPolicies(r.Context())
 	if err != nil {
 		writeError(w, r, CodeInternalError, err)
 		return
 	}
-	writeSuccessJSON(w, http.StatusOK, toPublicAuthConfigResponse(config))
+	writeSuccessJSON(w, http.StatusOK, publicAuthConfigResponse{RegistrationEnabled: policies.PublicRegistrationEnabled})
 }
 
 func (api *API) loginHandler(w http.ResponseWriter, r *http.Request) {
@@ -142,8 +56,8 @@ func (api *API) loginHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	api.auth.SetRefreshCookie(w, r, result.RefreshToken)
-	writeSuccessJSON(w, http.StatusOK, api.toSessionResponse(result))
+	api.cookie.set(w, result.RefreshToken)
+	writeSuccessJSON(w, http.StatusOK, toSessionResponse(result))
 }
 
 func (api *API) registerHandler(w http.ResponseWriter, r *http.Request) {
@@ -157,7 +71,7 @@ func (api *API) registerHandler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, CodeInvalidRequest, err)
 		return
 	}
-	result, err := api.auth.Register(r.Context(), auth.RegisterParams{
+	result, err := api.auth.Register(r.Context(), account.NewUser{
 		Username: payload.Username,
 		Email:    payload.Email,
 		Password: payload.Password,
@@ -167,14 +81,14 @@ func (api *API) registerHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	api.auth.SetRefreshCookie(w, r, result.RefreshToken)
-	writeSuccessJSON(w, http.StatusCreated, api.toSessionResponse(result))
+	api.cookie.set(w, result.RefreshToken)
+	writeSuccessJSON(w, http.StatusCreated, toSessionResponse(result))
 }
 
 func (api *API) refreshHandler(w http.ResponseWriter, r *http.Request) {
-	rawToken, err := api.auth.ReadRefreshCookie(r)
+	rawToken, err := api.cookie.read(r)
 	if err != nil {
-		api.auth.ClearRefreshCookie(w, r)
+		api.cookie.clear(w)
 		writeError(w, r, CodeInvalidToken, err)
 		return
 	}
@@ -185,7 +99,7 @@ func (api *API) refreshHandler(w http.ResponseWriter, r *http.Request) {
 		// On infrastructure failures the cookie is kept so a later page load can recover;
 		// the SPA still redirects for this request because it resets on any refresh error.
 		if auth.IsSessionInvalidError(err) {
-			api.auth.ClearRefreshCookie(w, r)
+			api.cookie.clear(w)
 			writeError(w, r, CodeInvalidToken, err)
 			return
 		}
@@ -193,12 +107,12 @@ func (api *API) refreshHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	api.auth.SetRefreshCookie(w, r, result.RefreshToken)
-	writeSuccessJSON(w, http.StatusOK, api.toSessionResponse(result))
+	api.cookie.set(w, result.RefreshToken)
+	writeSuccessJSON(w, http.StatusOK, toSessionResponse(result))
 }
 
 func (api *API) logoutHandler(w http.ResponseWriter, r *http.Request) {
-	rawToken, err := api.auth.ReadRefreshCookie(r)
+	rawToken, err := api.cookie.read(r)
 	if err == nil {
 		if logoutErr := api.auth.Logout(r.Context(), rawToken); logoutErr != nil && !errors.Is(logoutErr, auth.ErrInvalidRefreshToken) {
 			writeError(w, r, CodeInternalError, logoutErr)
@@ -206,18 +120,79 @@ func (api *API) logoutHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	api.auth.ClearRefreshCookie(w, r)
+	api.cookie.clear(w)
 	writeSuccessJSON(w, http.StatusOK, logoutResponse{LoggedOut: true})
 }
 
 func (api *API) meHandler(w http.ResponseWriter, r *http.Request) {
-	actor, ok := api.requireActor(w, r)
+	actor, ok := requireActor(w, r)
 	if !ok {
 		return
 	}
 
-	writeSuccessJSON(w, http.StatusOK, api.toViewerResponse(auth.Viewer{
-		User:          actor.User,
-		Authorization: actor.Authorization,
-	}))
+	writeSuccessJSON(w, http.StatusOK, toViewerResponse(actor.Viewer))
+}
+
+type viewerIdentityResponse struct {
+	ID        int64   `json:"id"`
+	Username  string  `json:"username"`
+	Email     *string `json:"email"`
+	AvatarURL *string `json:"avatarUrl"`
+	Status    string  `json:"status"`
+}
+
+// viewerAuthorizationResponse is the transport shape of a permission set.
+//
+// It is a separate type from authorization.ViewerAuthorization on purpose: the
+// domain model stores typed capabilities, while the wire contract stays a list of
+// strings. Renaming a JSON field therefore never reaches the permission model.
+type viewerAuthorizationResponse struct {
+	Role         string   `json:"role"`
+	Capabilities []string `json:"capabilities"`
+}
+
+type viewerResponse struct {
+	Identity      viewerIdentityResponse      `json:"identity"`
+	Authorization viewerAuthorizationResponse `json:"authorization"`
+}
+
+type sessionResponse struct {
+	AccessToken string         `json:"accessToken"`
+	TokenType   string         `json:"tokenType"`
+	ExpiresAt   time.Time      `json:"expiresAt"`
+	Viewer      viewerResponse `json:"viewer"`
+}
+
+func toViewerAuthorizationResponse(viewer authorization.ViewerAuthorization) viewerAuthorizationResponse {
+	capabilities := make([]string, len(viewer.Capabilities))
+	for index, capability := range viewer.Capabilities {
+		capabilities[index] = string(capability)
+	}
+
+	return viewerAuthorizationResponse{
+		Role:         viewer.Role,
+		Capabilities: capabilities,
+	}
+}
+
+func toViewerResponse(viewer auth.Viewer) viewerResponse {
+	return viewerResponse{
+		Identity: viewerIdentityResponse{
+			ID:        viewer.User.ID,
+			Username:  viewer.User.Username,
+			Email:     viewer.User.Email,
+			AvatarURL: toAvatarURL(viewer.User.AvatarPath),
+			Status:    viewer.User.Status,
+		},
+		Authorization: toViewerAuthorizationResponse(viewer.Authorization),
+	}
+}
+
+func toSessionResponse(result auth.SessionResult) sessionResponse {
+	return sessionResponse{
+		AccessToken: result.AccessToken,
+		TokenType:   "Bearer",
+		ExpiresAt:   result.ExpiresAt,
+		Viewer:      toViewerResponse(result.Viewer),
+	}
 }

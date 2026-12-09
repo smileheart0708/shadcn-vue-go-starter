@@ -2,16 +2,25 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
+	"net/url"
+	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/uptrace/bun"
+	"main/internal/account"
 	"main/internal/auth"
+	"main/internal/authorization"
+	"main/internal/avatar"
+	"main/internal/database/dialect"
+	"main/internal/database/dialect/postgresql"
 	"main/internal/database/dialect/sqlite"
 	"main/internal/database/migrate"
-	"main/internal/identity"
 )
 
 func TestCreateUserReturnsGeneratedIDAndDomainErrors(t *testing.T) {
@@ -21,11 +30,11 @@ func TestCreateUserReturnsGeneratedIDAndDomainErrors(t *testing.T) {
 	ctx := context.Background()
 
 	email := "owner@example.test"
-	created, err := repository.CreateUser(ctx, identity.CreateUserParams{
+	created, err := repository.CreateUser(ctx, account.CreateUserParams{
 		Username:     "owner",
 		Email:        &email,
 		PasswordHash: "hash",
-		Role:         identity.RoleOwner,
+		Role:         authorization.RoleOwner,
 	})
 	if err != nil {
 		t.Fatalf("CreateUser() error = %v", err)
@@ -37,28 +46,28 @@ func TestCreateUserReturnsGeneratedIDAndDomainErrors(t *testing.T) {
 		t.Fatalf("LastActiveAt = %v, want nil before any session", created.LastActiveAt)
 	}
 
-	if _, err := repository.CreateUser(ctx, identity.CreateUserParams{
+	if _, err := repository.CreateUser(ctx, account.CreateUserParams{
 		Username:     "owner",
 		PasswordHash: "hash",
-		Role:         identity.RoleUser,
-	}); !errors.Is(err, identity.ErrUsernameTaken) {
+		Role:         authorization.RoleUser,
+	}); !errors.Is(err, account.ErrUsernameTaken) {
 		t.Fatalf("duplicate username error = %v, want ErrUsernameTaken", err)
 	}
 
-	if _, err := repository.CreateUser(ctx, identity.CreateUserParams{
+	if _, err := repository.CreateUser(ctx, account.CreateUserParams{
 		Username:     "someone",
 		Email:        &email,
 		PasswordHash: "hash",
-		Role:         identity.RoleUser,
-	}); !errors.Is(err, identity.ErrEmailTaken) {
+		Role:         authorization.RoleUser,
+	}); !errors.Is(err, account.ErrEmailTaken) {
 		t.Fatalf("duplicate email error = %v, want ErrEmailTaken", err)
 	}
 
-	if _, err := repository.CreateUser(ctx, identity.CreateUserParams{
+	if _, err := repository.CreateUser(ctx, account.CreateUserParams{
 		Username:     "second-owner",
 		PasswordHash: "hash",
-		Role:         identity.RoleOwner,
-	}); !errors.Is(err, identity.ErrOwnerAlreadyExists) {
+		Role:         authorization.RoleOwner,
+	}); !errors.Is(err, account.ErrOwnerAlreadyExists) {
 		t.Fatalf("second owner error = %v, want ErrOwnerAlreadyExists", err)
 	}
 
@@ -81,21 +90,21 @@ func TestGetAuthRecordByIdentifierSeparatesUsernamesFromEmails(t *testing.T) {
 	repository := newTestStore(t)
 	ctx := context.Background()
 
-	legacy, err := repository.CreateUser(ctx, identity.CreateUserParams{
+	legacy, err := repository.CreateUser(ctx, account.CreateUserParams{
 		Username:     "carol@example.com",
 		PasswordHash: "hash",
-		Role:         identity.RoleUser,
+		Role:         authorization.RoleUser,
 	})
 	if err != nil {
 		t.Fatalf("CreateUser(legacy email-shaped username) error = %v", err)
 	}
 
 	emailOwner := "carol@example.com"
-	created, err := repository.CreateUser(ctx, identity.CreateUserParams{
+	created, err := repository.CreateUser(ctx, account.CreateUserParams{
 		Username:     "carol",
 		Email:        &emailOwner,
 		PasswordHash: "hash",
-		Role:         identity.RoleUser,
+		Role:         authorization.RoleUser,
 	})
 	if err != nil {
 		t.Fatalf("CreateUser(email owner) error = %v", err)
@@ -124,12 +133,12 @@ func TestListUsersFiltersPagesAndReportsLastActivity(t *testing.T) {
 	repository := newTestStore(t)
 	ctx := context.Background()
 
-	created := make([]identity.User, 0, 3)
+	created := make([]account.User, 0, 3)
 	for _, username := range []string{"alice", "bob", "carol"} {
-		user, err := repository.CreateUser(ctx, identity.CreateUserParams{
+		user, err := repository.CreateUser(ctx, account.CreateUserParams{
 			Username:     username,
 			PasswordHash: "hash",
-			Role:         identity.RoleUser,
+			Role:         authorization.RoleUser,
 		})
 		if err != nil {
 			t.Fatalf("CreateUser(%q) error = %v", username, err)
@@ -150,7 +159,7 @@ func TestListUsersFiltersPagesAndReportsLastActivity(t *testing.T) {
 		t.Fatalf("CreateSession() error = %v", err)
 	}
 
-	page, err := repository.ListUsers(ctx, identity.ListUsersParams{Page: 1, PageSize: 2})
+	page, err := repository.ListUsers(ctx, account.ListUsersParams{Page: 1, PageSize: 2})
 	if err != nil {
 		t.Fatalf("ListUsers() error = %v", err)
 	}
@@ -158,7 +167,7 @@ func TestListUsersFiltersPagesAndReportsLastActivity(t *testing.T) {
 		t.Fatalf("ListUsers() = total %d, items %d; want total 3, items 2", page.Total, len(page.Items))
 	}
 
-	secondPage, err := repository.ListUsers(ctx, identity.ListUsersParams{Page: 2, PageSize: 2})
+	secondPage, err := repository.ListUsers(ctx, account.ListUsersParams{Page: 2, PageSize: 2})
 	if err != nil {
 		t.Fatalf("ListUsers(page 2) error = %v", err)
 	}
@@ -166,7 +175,7 @@ func TestListUsersFiltersPagesAndReportsLastActivity(t *testing.T) {
 		t.Fatalf("second page items = %d, want 1", len(secondPage.Items))
 	}
 
-	filtered, err := repository.ListUsers(ctx, identity.ListUsersParams{Query: "ALI", Page: 1, PageSize: 10})
+	filtered, err := repository.ListUsers(ctx, account.ListUsersParams{Query: "ALI", Page: 1, PageSize: 10})
 	if err != nil {
 		t.Fatalf("ListUsers(query) error = %v", err)
 	}
@@ -179,7 +188,7 @@ func TestListUsersFiltersPagesAndReportsLastActivity(t *testing.T) {
 
 	// LIKE metacharacters in the search term must match literally, not act as wildcards.
 	for _, wildcard := range []string{"%", "_"} {
-		matches, err := repository.ListUsers(ctx, identity.ListUsersParams{Query: wildcard, Page: 1, PageSize: 10})
+		matches, err := repository.ListUsers(ctx, account.ListUsersParams{Query: wildcard, Page: 1, PageSize: 10})
 		if err != nil {
 			t.Fatalf("ListUsers(query %q) error = %v", wildcard, err)
 		}
@@ -188,10 +197,10 @@ func TestListUsersFiltersPagesAndReportsLastActivity(t *testing.T) {
 		}
 	}
 
-	if _, err := repository.SetUserStatus(ctx, created[1].ID, identity.StatusDisabled); err != nil {
+	if _, err := repository.SetUserStatus(ctx, created[1].ID, account.StatusDisabled); err != nil {
 		t.Fatalf("SetUserStatus() error = %v", err)
 	}
-	disabled, err := repository.ListUsers(ctx, identity.ListUsersParams{Status: identity.StatusDisabled, Page: 1, PageSize: 10})
+	disabled, err := repository.ListUsers(ctx, account.ListUsersParams{Status: account.StatusDisabled, Page: 1, PageSize: 10})
 	if err != nil {
 		t.Fatalf("ListUsers(status) error = %v", err)
 	}
@@ -206,10 +215,10 @@ func TestRotateSessionEnforcesHashAndReuseGrace(t *testing.T) {
 	repository := newTestStore(t)
 	ctx := context.Background()
 
-	user, err := repository.CreateUser(ctx, identity.CreateUserParams{
+	user, err := repository.CreateUser(ctx, account.CreateUserParams{
 		Username:     "rotator",
 		PasswordHash: "hash",
-		Role:         identity.RoleUser,
+		Role:         authorization.RoleUser,
 	})
 	if err != nil {
 		t.Fatalf("CreateUser() error = %v", err)
@@ -283,10 +292,10 @@ func TestRotateSessionReplayDoesNotExtendReuseGrace(t *testing.T) {
 	repository := newTestStore(t)
 	ctx := context.Background()
 
-	user, err := repository.CreateUser(ctx, identity.CreateUserParams{
+	user, err := repository.CreateUser(ctx, account.CreateUserParams{
 		Username:     "replayer",
 		PasswordHash: "hash",
-		Role:         identity.RoleUser,
+		Role:         authorization.RoleUser,
 	})
 	if err != nil {
 		t.Fatalf("CreateUser() error = %v", err)
@@ -338,10 +347,10 @@ func TestUpdateProfileWritesFieldsAndReportsMissingUser(t *testing.T) {
 	repository := newTestStore(t)
 	ctx := context.Background()
 
-	created, err := repository.CreateUser(ctx, identity.CreateUserParams{
+	created, err := repository.CreateUser(ctx, account.CreateUserParams{
 		Username:     "alice",
 		PasswordHash: "hash",
-		Role:         identity.RoleUser,
+		Role:         authorization.RoleUser,
 	})
 	if err != nil {
 		t.Fatalf("CreateUser() error = %v", err)
@@ -367,7 +376,7 @@ func TestUpdateProfileWritesFieldsAndReportsMissingUser(t *testing.T) {
 		t.Fatalf("persisted user = %+v, want the updated fields", loaded)
 	}
 
-	if _, err := repository.UpdateProfile(ctx, created.ID+1000, "ghost", nil); !errors.Is(err, identity.ErrUserNotFound) {
+	if _, err := repository.UpdateProfile(ctx, created.ID+1000, "ghost", nil); !errors.Is(err, account.ErrUserNotFound) {
 		t.Fatalf("UpdateProfile(missing) error = %v, want ErrUserNotFound", err)
 	}
 }
@@ -386,10 +395,10 @@ func TestListAvatarPathsTracksUserReferences(t *testing.T) {
 		t.Fatalf("ListAvatarPaths(empty) = %v, want no entries", paths)
 	}
 
-	created, err := repository.CreateUser(ctx, identity.CreateUserParams{
+	created, err := repository.CreateUser(ctx, account.CreateUserParams{
 		Username:     "owner",
 		PasswordHash: "hash",
-		Role:         identity.RoleOwner,
+		Role:         authorization.RoleOwner,
 	})
 	if err != nil {
 		t.Fatalf("CreateUser() error = %v", err)
@@ -405,7 +414,7 @@ func TestListAvatarPathsTracksUserReferences(t *testing.T) {
 	}
 
 	name := "0123456789abcdef0123456789abcdef.png"
-	if _, err := repository.UpdateAvatar(ctx, created.ID, &name); err != nil {
+	if _, _, err := repository.SwapAvatar(ctx, created.ID, name); err != nil {
 		t.Fatalf("UpdateAvatar() error = %v", err)
 	}
 
@@ -417,7 +426,7 @@ func TestListAvatarPathsTracksUserReferences(t *testing.T) {
 		t.Fatalf("ListAvatarPaths() = %v, want [%q]", paths, name)
 	}
 
-	if err := repository.DeleteUser(ctx, created.ID); err != nil {
+	if _, err := repository.DeleteUser(ctx, created.ID); err != nil {
 		t.Fatalf("DeleteUser() error = %v", err)
 	}
 	paths, err = repository.ListAvatarPaths(ctx)
@@ -438,10 +447,10 @@ func TestGetUserBasicByIDOmitsLastActivity(t *testing.T) {
 	repository := newTestStore(t)
 	ctx := context.Background()
 
-	created, err := repository.CreateUser(ctx, identity.CreateUserParams{
+	created, err := repository.CreateUser(ctx, account.CreateUserParams{
 		Username:     "alice",
 		PasswordHash: "hash",
-		Role:         identity.RoleUser,
+		Role:         authorization.RoleUser,
 	})
 	if err != nil {
 		t.Fatalf("CreateUser() error = %v", err)
@@ -477,7 +486,7 @@ func TestGetUserBasicByIDOmitsLastActivity(t *testing.T) {
 	if basic.ID != created.ID || basic.Username != created.Username || basic.Role != created.Role || basic.Status != created.Status {
 		t.Fatalf("GetUserBasicByID() = %+v, want the user's own fields", basic)
 	}
-	if _, err := repository.GetUserBasicByID(ctx, created.ID+1000); !errors.Is(err, identity.ErrUserNotFound) {
+	if _, err := repository.GetUserBasicByID(ctx, created.ID+1000); !errors.Is(err, account.ErrUserNotFound) {
 		t.Fatalf("GetUserBasicByID(missing) error = %v, want ErrUserNotFound", err)
 	}
 }
@@ -491,10 +500,10 @@ func TestUpdatePasswordAndRevokeSessionsReportsMissingCredential(t *testing.T) {
 	repository := newTestStore(t)
 	ctx := context.Background()
 
-	created, err := repository.CreateUser(ctx, identity.CreateUserParams{
+	created, err := repository.CreateUser(ctx, account.CreateUserParams{
 		Username:     "alice",
 		PasswordHash: "hash",
-		Role:         identity.RoleUser,
+		Role:         authorization.RoleUser,
 	})
 	if err != nil {
 		t.Fatalf("CreateUser() error = %v", err)
@@ -505,7 +514,7 @@ func TestUpdatePasswordAndRevokeSessionsReportsMissingCredential(t *testing.T) {
 	}
 
 	err = repository.UpdatePasswordAndRevokeSessions(ctx, created.ID, "new-hash", time.Now().UTC())
-	if !errors.Is(err, identity.ErrUserNotFound) {
+	if !errors.Is(err, account.ErrUserNotFound) {
 		t.Fatalf("UpdatePasswordAndRevokeSessions() error = %v, want ErrUserNotFound", err)
 	}
 
@@ -521,10 +530,15 @@ func TestUpdatePasswordAndRevokeSessionsReportsMissingCredential(t *testing.T) {
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
 
-	driver := sqlite.New()
-	sqldb, err := driver.Open(context.Background(), filepath.Join(t.TempDir(), "app.db"))
+	var driver dialect.Driver = sqlite.New()
+	dsn := filepath.Join(t.TempDir(), "app.db")
+	if server := os.Getenv("TEST_POSTGRES_URL"); server != "" {
+		driver = postgresql.New()
+		dsn = isolatedPostgresURL(t, server)
+	}
+	sqldb, err := driver.Open(t.Context(), dsn)
 	if err != nil {
-		t.Fatalf("open SQLite: %v", err)
+		t.Fatalf("open test database: %v", err)
 	}
 	db := bun.NewDB(sqldb, driver.BunDialect())
 	t.Cleanup(func() {
@@ -536,4 +550,148 @@ func newTestStore(t *testing.T) *Store {
 		t.Fatalf("apply migrations: %v", migrateErr)
 	}
 	return New(db, driver)
+}
+
+// A separate schema per test lets the same storage contracts run concurrently on PostgreSQL.
+func isolatedPostgresURL(t *testing.T, server string) string {
+	t.Helper()
+	d := postgresql.New()
+	conn, err := d.Open(t.Context(), server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := bun.NewDB(conn, d.BunDialect())
+	t.Cleanup(func() {
+		if err := admin.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	schema := "starter_test_" + strings.ToLower(rand.Text())
+	if _, err := admin.ExecContext(t.Context(), "CREATE SCHEMA ?", bun.Ident(schema)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := admin.ExecContext(ctx, "DROP SCHEMA ? CASCADE", bun.Ident(schema)); err != nil {
+			t.Error(err)
+		}
+	})
+	u, err := url.Parse(server)
+	if err != nil {
+		t.Fatal("invalid TEST_POSTGRES_URL")
+	}
+	q := u.Query()
+	q.Set("search_path", schema)
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func TestRegistrationRollsBackAndCanRetry(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	ctx := t.Context()
+	input := account.CreateUserParams{Username: "member", Role: authorization.RoleUser, PasswordHash: "hash"}
+	issueErr := errors.New("signing failed")
+	if err := store.RegisterUser(ctx, input, func(account.User) (auth.Session, error) { return auth.Session{}, issueErr }); !errors.Is(err, issueErr) {
+		t.Fatalf("signing failure = %v", err)
+	}
+	issue := func(user account.User) (auth.Session, error) {
+		now := time.Now().UTC()
+		return auth.Session{ID: "session", UserID: user.ID, RefreshTokenHash: "hash", CreatedAt: now, LastUsedAt: now, ExpiresAt: now.Add(time.Hour), IdleExpiresAt: now.Add(time.Hour)}, nil
+	}
+	if err := store.RegisterUser(ctx, input, func(user account.User) (auth.Session, error) {
+		session, err := issue(user)
+		session.UserID = -1 // Force the session INSERT to fail after credentials have been written.
+		return session, err
+	}); err == nil {
+		t.Fatal("expected session foreign key violation")
+	}
+	for _, model := range []any{(*userRow)(nil), (*credentialRow)(nil), (*sessionRow)(nil)} {
+		count, err := store.db.NewSelect().Model(model).Count(ctx)
+		if err != nil || count != 0 {
+			t.Fatalf("after rollback %T count = %d, err = %v", model, count, err)
+		}
+	}
+	var wg sync.WaitGroup
+	results := make(chan error, 2)
+	for range 2 {
+		wg.Go(func() { results <- store.RegisterUser(ctx, input, issue) })
+	}
+	wg.Wait()
+	close(results)
+	var committed, duplicates int
+	for err := range results {
+		switch {
+		case err == nil:
+			committed++
+		case errors.Is(err, account.ErrUsernameTaken):
+			duplicates++
+		default:
+			t.Fatal(err)
+		}
+	}
+	if committed != 1 || duplicates != 1 {
+		t.Fatalf("commits = %d, duplicates = %d", committed, duplicates)
+	}
+	session, err := store.GetSession(ctx, "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := store.GetAuthRecordByIdentifier(ctx, "member")
+	if err != nil || record.ID != session.UserID || record.PasswordHash != "hash" {
+		t.Fatalf("registered account and session disagree: user %d, session user %d, err %v", record.ID, session.UserID, err)
+	}
+}
+
+func TestConcurrentAvatarReplacementsCleanSupersededFiles(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := newTestStore(t)
+	dir := t.TempDir()
+	accounts := account.NewService(store, avatar.New(dir))
+	user, err := store.CreateUser(ctx, account.CreateUserParams{Username: "alice", Role: authorization.RoleUser, PasswordHash: "hash"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var group sync.WaitGroup
+	for range 5 {
+		group.Go(func() {
+			if _, replaceErr := accounts.ReplaceAvatar(ctx, user.ID, []byte("\x89PNG\r\n\x1a\n")); replaceErr != nil {
+				t.Error(replaceErr)
+			}
+		})
+	}
+	group.Wait()
+	current, err := store.GetUserBasicByID(ctx, user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := os.ReadDir(filepath.Join(dir, "avatars"))
+	if err != nil || len(files) != 1 || current.AvatarPath == nil || files[0].Name() != *current.AvatarPath {
+		t.Fatalf("replacement left files %v, path %v, error %v", files, current.AvatarPath, err)
+	}
+}
+
+func TestConcurrentDisableOnlyRevokesOnce(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := newTestStore(t)
+	user, err := store.CreateUser(ctx, account.CreateUserParams{Username: "member", Role: authorization.RoleUser, PasswordHash: "hash"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var group sync.WaitGroup
+	for range 3 {
+		group.Go(func() {
+			if _, err := store.SetUserStatus(ctx, user.ID, account.StatusDisabled); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	group.Wait()
+	current, err := store.GetUserBasicByID(ctx, user.ID)
+	if err != nil || current.SecurityVersion != user.SecurityVersion+1 {
+		t.Fatalf("security version = %d, err = %v", current.SecurityVersion, err)
+	}
 }

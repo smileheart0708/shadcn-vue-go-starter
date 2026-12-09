@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"main/internal/account"
 	"main/internal/database"
-	"main/internal/identity"
 	"main/internal/setup"
 )
 
@@ -27,14 +27,17 @@ func TestCompleteOnlyRunsOnceAndPersistsOwner(t *testing.T) {
 		}
 	})
 
-	service := setup.NewService(runtime.Store)
-
-	owner, err := service.Complete(context.Background(), setup.CompleteSetupInput{
-		Username: "owner",
-		Password: "owner1234",
-	})
+	input, err := setup.PrepareOwner(t.Context(), "owner", "owner1234")
 	if err != nil {
-		t.Fatalf("failed to complete setup: %v", err)
+		t.Fatal(err)
+	}
+	completed, err := runtime.Store.CompleteInitialOwner(t.Context(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := runtime.Store.GetUserByID(t.Context(), completed.OwnerID)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if owner.Email != nil {
 		t.Fatalf("expected setup owner email to be nil, got %q", *owner.Email)
@@ -43,19 +46,16 @@ func TestCompleteOnlyRunsOnceAndPersistsOwner(t *testing.T) {
 		t.Fatalf("expected owner role, got %+v", owner.Role)
 	}
 
-	_, err = service.Complete(context.Background(), setup.CompleteSetupInput{
-		Username: "other",
-		Password: "password123",
-	})
+	_, err = runtime.Store.CompleteInitialOwner(t.Context(), input)
 	if !errors.Is(err, setup.ErrAlreadyCompleted) {
 		t.Fatalf("expected ErrAlreadyCompleted, got %v", err)
 	}
 
-	state, err := service.GetState(context.Background())
+	state, err := runtime.Store.GetState(context.Background())
 	if err != nil {
 		t.Fatalf("failed to read setup state: %v", err)
 	}
-	if !state.SetupCompleted {
+	if !state.SetupCompleted || state.SetupCompletedAt == nil || !completed.CompletedAt.Equal(*state.SetupCompletedAt) {
 		t.Fatal("expected setup state to be completed")
 	}
 	if state.OwnerUserID == nil || *state.OwnerUserID != owner.ID {
@@ -66,15 +66,8 @@ func TestCompleteOnlyRunsOnceAndPersistsOwner(t *testing.T) {
 func TestCompleteRejectsBlankUsername(t *testing.T) {
 	t.Parallel()
 
-	// The check must run before storage is touched, so an embedded nil repository — which
-	// panics on any call — is enough and proves that ordering.
-	service := setup.NewService(struct{ setup.Repository }{})
-
-	_, err := service.Complete(context.Background(), setup.CompleteSetupInput{
-		Username: "   ",
-		Password: "password123",
-	})
-	if !errors.Is(err, identity.ErrUsernameRequired) {
-		t.Fatalf("expected identity.ErrUsernameRequired, got %v", err)
+	_, err := setup.PrepareOwner(t.Context(), "   ", "password123")
+	if !errors.Is(err, account.ErrUsernameRequired) {
+		t.Fatalf("expected account.ErrUsernameRequired, got %v", err)
 	}
 }

@@ -4,11 +4,10 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
-	"main/internal/accountpolicies"
-	"main/internal/auth"
-	"main/internal/identity"
+	"main/internal/account"
 )
 
 type accountPoliciesResponse struct {
@@ -40,7 +39,7 @@ type updateManagementUserRequest struct {
 }
 
 func (api *API) getAccountPoliciesHandler(w http.ResponseWriter, r *http.Request) {
-	policies, err := api.policies.Get(r.Context())
+	policies, err := api.accounts.GetPolicies(r.Context())
 	if err != nil {
 		writeError(w, r, CodeInternalError, err)
 		return
@@ -55,7 +54,7 @@ func (api *API) updateAccountPoliciesHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	policies, err := api.policies.Update(r.Context(), accountpolicies.UpdateInput{
+	policies, err := api.accounts.UpdatePolicies(r.Context(), account.PolicyUpdate{
 		PublicRegistrationEnabled:         payload.PublicRegistrationEnabled,
 		SelfServiceAccountDeletionEnabled: payload.SelfServiceAccountDeletionEnabled,
 	})
@@ -68,12 +67,12 @@ func (api *API) updateAccountPoliciesHandler(w http.ResponseWriter, r *http.Requ
 }
 
 func (api *API) listManagementUsersHandler(w http.ResponseWriter, r *http.Request) {
-	actor, ok := api.requireActor(w, r)
+	actor, ok := requireActor(w, r)
 	if !ok {
 		return
 	}
 
-	result, err := api.identities.ListUsers(r.Context(), identity.ListUsersParams{
+	result, err := api.accounts.ListManagedUsers(r.Context(), actor.User, account.ListUsersParams{
 		Query:    r.URL.Query().Get("q"),
 		Status:   r.URL.Query().Get("status"),
 		Page:     parsePositiveIntQuery(r, "page"),
@@ -86,7 +85,7 @@ func (api *API) listManagementUsersHandler(w http.ResponseWriter, r *http.Reques
 
 	items := make([]managedUserResponse, 0, len(result.Items))
 	for _, item := range result.Items {
-		items = append(items, api.managedUserViewOf(actor, item))
+		items = append(items, toManagedUserResponse(item))
 	}
 
 	writeSuccessJSON(w, http.StatusOK, managementUsersPageResponse{
@@ -103,7 +102,11 @@ func (api *API) createManagementUserHandler(w http.ResponseWriter, r *http.Reque
 		writeError(w, r, CodeInvalidRequest, err)
 		return
 	}
-	created, err := api.auth.CreateManagedUser(r.Context(), auth.CreateManagedUserParams{
+	actor, ok := requireActor(w, r)
+	if !ok {
+		return
+	}
+	created, err := api.accounts.CreateManagedUser(r.Context(), actor.User, account.NewUser{
 		Username: payload.Username,
 		Email:    payload.Email,
 		Password: payload.Password,
@@ -113,29 +116,17 @@ func (api *API) createManagementUserHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// A freshly created account is not manageable by the actor: the actor cannot
-	// act on itself, and every other case is filtered by ManagedUserActions.
-	writeSuccessJSON(w, http.StatusCreated, api.toManagedUserResponse(created, []identity.ManagedUserAction{}))
+	writeSuccessJSON(w, http.StatusCreated, toManagedUserResponse(created))
 }
 
 func (api *API) updateManagementUserHandler(w http.ResponseWriter, r *http.Request) {
-	actor, ok := api.requireActor(w, r)
+	actor, ok := requireActor(w, r)
 	if !ok {
 		return
 	}
 
 	targetID, ok := parseInt64PathValue(w, r, "id")
 	if !ok {
-		return
-	}
-
-	targetUser, ok := api.loadManagedUser(w, r, targetID)
-	if !ok {
-		return
-	}
-	actorTarget := managedUserTargetOf(actor.User)
-	if !identity.CanManageUser(actorTarget, managedUserTargetOf(targetUser), identity.ManagedUserActionUpdate) {
-		writeError(w, r, CodeForbidden)
 		return
 	}
 
@@ -144,7 +135,7 @@ func (api *API) updateManagementUserHandler(w http.ResponseWriter, r *http.Reque
 		writeError(w, r, CodeInvalidRequest, err)
 		return
 	}
-	updated, err := api.identities.UpdateManagedUser(r.Context(), targetUser.ID, identity.UpdateManagedUserParams{
+	updated, err := api.accounts.UpdateManagedUser(r.Context(), actor.User, targetID, account.UpdateManagedUserParams{
 		Username: payload.Username,
 		Email:    payload.Email,
 	})
@@ -153,19 +144,19 @@ func (api *API) updateManagementUserHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	writeSuccessJSON(w, http.StatusOK, api.managedUserViewOf(actor, updated))
+	writeSuccessJSON(w, http.StatusOK, toManagedUserResponse(updated))
 }
 
 func (api *API) disableManagementUserHandler(w http.ResponseWriter, r *http.Request) {
-	api.setManagementUserStatusHandler(w, r, identity.StatusDisabled, identity.ManagedUserActionDisable)
+	api.setManagementUserStatusHandler(w, r, false)
 }
 
 func (api *API) enableManagementUserHandler(w http.ResponseWriter, r *http.Request) {
-	api.setManagementUserStatusHandler(w, r, identity.StatusActive, identity.ManagedUserActionEnable)
+	api.setManagementUserStatusHandler(w, r, true)
 }
 
-func (api *API) setManagementUserStatusHandler(w http.ResponseWriter, r *http.Request, status string, action identity.ManagedUserAction) {
-	actor, ok := api.requireActor(w, r)
+func (api *API) setManagementUserStatusHandler(w http.ResponseWriter, r *http.Request, enabled bool) {
+	actor, ok := requireActor(w, r)
 	if !ok {
 		return
 	}
@@ -175,58 +166,16 @@ func (api *API) setManagementUserStatusHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	targetUser, ok := api.loadManagedUser(w, r, targetID)
-	if !ok {
-		return
-	}
-	actorTarget := managedUserTargetOf(actor.User)
-	if !identity.CanManageUser(actorTarget, managedUserTargetOf(targetUser), action) {
-		writeError(w, r, CodeForbidden)
-		return
-	}
-
-	updated, err := api.identities.SetUserStatus(r.Context(), targetUser.ID, status)
-	if err != nil {
-		// loadManagedUser already succeeded, so a not-found here means the target was
-		// deleted in between. The mapping table answers 404, which keeps the race from
-		// being misreported as a server fault.
-		writeDomainError(w, r, err)
-		return
-	}
-
-	writeSuccessJSON(w, http.StatusOK, api.managedUserViewOf(actor, updated))
-}
-
-func (api *API) loadManagedUser(w http.ResponseWriter, r *http.Request, targetID int64) (identity.User, bool) {
-	targetUser, err := api.identities.GetUserByID(r.Context(), targetID)
+	updated, err := api.accounts.SetManagedUserEnabled(r.Context(), actor.User, targetID, enabled)
 	if err != nil {
 		writeDomainError(w, r, err)
-		return identity.User{}, false
+		return
 	}
-	return targetUser, true
+
+	writeSuccessJSON(w, http.StatusOK, toManagedUserResponse(updated))
 }
 
-// managedUserTargetOf is the single conversion from a user to a permission target.
-// The same three fields feed both ManagedUserActions and CanManageUser, so assembling
-// the struct by hand at each call site is how the list and the single-user response
-// drift apart.
-func managedUserTargetOf(user identity.User) identity.ManagedUserTarget {
-	return identity.ManagedUserTarget{
-		UserID: user.ID,
-		Role:   user.Role,
-		Status: user.Status,
-	}
-}
-
-// managedUserViewOf keeps every response that carries an action list on one path.
-func (api *API) managedUserViewOf(actor auth.Actor, user identity.User) managedUserResponse {
-	return api.toManagedUserResponse(user, identity.ManagedUserActions(
-		managedUserTargetOf(actor.User),
-		managedUserTargetOf(user),
-	))
-}
-
-func toAccountPoliciesResponse(policies accountpolicies.Policies) accountPoliciesResponse {
+func toAccountPoliciesResponse(policies account.Policies) accountPoliciesResponse {
 	return accountPoliciesResponse{
 		PublicRegistrationEnabled:         policies.PublicRegistrationEnabled,
 		SelfServiceAccountDeletionEnabled: policies.SelfServiceAccountDeletionEnabled,
@@ -234,7 +183,7 @@ func toAccountPoliciesResponse(policies accountpolicies.Policies) accountPolicie
 }
 
 // parsePositiveIntQuery answers 0 for a value that is absent or unusable. The default
-// and the upper bound live in identity.normalizeListParams only: repeating them here
+// and the upper bound live in account.normalizeListParams only: repeating them here
 // is how a paging contract ends up with two different sets of numbers.
 func parsePositiveIntQuery(r *http.Request, key string) int {
 	parsed, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get(key)))
@@ -252,4 +201,42 @@ func parseInt64PathValue(w http.ResponseWriter, r *http.Request, key string) (in
 		return 0, false
 	}
 	return parsed, true
+}
+
+type managedUserResponse struct {
+	ID           int64      `json:"id"`
+	Username     string     `json:"username"`
+	Email        *string    `json:"email"`
+	AvatarURL    *string    `json:"avatarUrl"`
+	Role         string     `json:"role"`
+	Status       string     `json:"status"`
+	LastActiveAt *time.Time `json:"lastActiveAt"`
+	CreatedAt    time.Time  `json:"createdAt"`
+	UpdatedAt    time.Time  `json:"updatedAt"`
+	Actions      []string   `json:"actions"`
+}
+
+func toManagedUserResponse(user account.ManagedUser) managedUserResponse {
+	return managedUserResponse{
+		ID:           user.ID,
+		Username:     user.Username,
+		Email:        user.Email,
+		AvatarURL:    toAvatarURL(user.AvatarPath),
+		Role:         user.Role,
+		Status:       user.Status,
+		LastActiveAt: user.LastActiveAt,
+		CreatedAt:    user.CreatedAt,
+		UpdatedAt:    user.UpdatedAt,
+		Actions:      managedUserActionsToStrings(user.Actions),
+	}
+}
+
+// managedUserActionsToStrings converts the actions to their wire strings.
+func managedUserActionsToStrings(actions []account.ManagedUserAction) []string {
+	values := make([]string, len(actions))
+	for index, action := range actions {
+		values[index] = string(action)
+	}
+
+	return values
 }

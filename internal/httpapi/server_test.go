@@ -13,30 +13,28 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"main/internal/accountpolicies"
+	"main/internal/account"
 	"main/internal/auth"
 	"main/internal/authorization"
 	"main/internal/avatar"
 	"main/internal/database"
-	"main/internal/identity"
 	"main/internal/installation"
 	"main/internal/logging"
-	"main/internal/setup"
 )
 
 type testContext struct {
-	handler         http.Handler
-	authService     *auth.Service
-	identityService *identity.Service
-	policiesService *accountpolicies.Service
-	setupService    *setup.Service
-	logStream       *logging.Stream
-	dataDir         string
+	handler http.Handler
+
+	accounts *account.Service
+
+	logStream *logging.Stream
+	dataDir   string
 }
 
 type testSuccessEnvelope[T any] struct {
@@ -75,7 +73,7 @@ func TestInstallSetupOnlyRunsOnceAndCreatesOwnerSession(t *testing.T) {
 	if refreshCookie == nil {
 		t.Fatal("expected refresh cookie after setup")
 	}
-	if session.Viewer.Authorization.Role != identity.RoleOwner {
+	if session.Viewer.Authorization.Role != authorization.RoleOwner {
 		t.Fatalf("expected owner role after setup, got %+v", session.Viewer.Authorization.Role)
 	}
 
@@ -140,8 +138,8 @@ func TestOwnerCanCreateManagedUserByDefault(t *testing.T) {
 	ownerSession, _ := performSetup(t, ctx)
 
 	rec := createManagedUser(t, ctx, ownerSession.AccessToken, memberCreatePayload)
-	if rec.Role != identity.RoleUser {
-		t.Fatalf("expected created user role %q, got %q", identity.RoleUser, rec.Role)
+	if rec.Role != authorization.RoleUser {
+		t.Fatalf("expected created user role %q, got %q", authorization.RoleUser, rec.Role)
 	}
 }
 
@@ -233,7 +231,7 @@ func TestUsernamePolicyRejectsNonASCIIAndInvalidSeparators(t *testing.T) {
 	ctx := newTestContext(t)
 	ownerSession, _ := performSetup(t, ctx)
 
-	// The full rule matrix belongs to identity.TestValidateUsername; this covers the
+	// The full rule matrix belongs to account.TestValidateUsername; this covers the
 	// HTTP mapping and the JSON transport of non-ASCII/control characters. Do not copy
 	// every case here again.
 	invalidUsernames := []string{
@@ -329,10 +327,10 @@ func TestPublicRegistrationToggleControlsRegisterRefreshReplayAndLogoutFlow(t *t
 	}
 	var refreshedEnvelope testSuccessEnvelope[sessionResponse]
 	decodeJSONResponse(t, refreshRec.Body.Bytes(), &refreshedEnvelope)
-	if refreshedEnvelope.Data.Viewer.Authorization.Role != identity.RoleUser {
+	if refreshedEnvelope.Data.Viewer.Authorization.Role != authorization.RoleUser {
 		t.Fatalf("expected user role after registration, got %+v", refreshedEnvelope.Data.Viewer.Authorization.Role)
 	}
-	nextCookie := findCookie(refreshRec.Result().Cookies(), ctx.authServiceCookieName())
+	nextCookie := findCookie(refreshRec.Result().Cookies(), testCookieName())
 	if nextCookie == nil || nextCookie.Value == memberCookie.Value {
 		t.Fatal("expected rotated refresh cookie")
 	}
@@ -347,7 +345,7 @@ func TestPublicRegistrationToggleControlsRegisterRefreshReplayAndLogoutFlow(t *t
 	if replayRec.Code != http.StatusOK {
 		t.Fatalf("expected status %d for in-grace replay, got %d: %s", http.StatusOK, replayRec.Code, replayRec.Body.String())
 	}
-	if findCookie(replayRec.Result().Cookies(), ctx.authServiceCookieName()) == nil {
+	if findCookie(replayRec.Result().Cookies(), testCookieName()) == nil {
 		t.Fatal("expected a rotated refresh cookie on in-grace replay")
 	}
 
@@ -376,7 +374,7 @@ func TestLogoutIgnoresInvalidRefreshTokenCookie(t *testing.T) {
 	performSetup(t, ctx)
 
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/auth/logout", nil)
-	req.AddCookie(&http.Cookie{Name: ctx.authServiceCookieName(), Value: "not-a-refresh-token"}) //nolint:gosec // 请求侧伪造 cookie，Secure/HttpOnly/SameSite 只约束响应里的 Set-Cookie
+	req.AddCookie(&http.Cookie{Name: testCookieName(), Value: "not-a-refresh-token"}) //nolint:gosec // 请求侧伪造 cookie，Secure/HttpOnly/SameSite 只约束响应里的 Set-Cookie
 	rec := httptest.NewRecorder()
 	ctx.handler.ServeHTTP(rec, req)
 
@@ -401,7 +399,7 @@ func TestLogoutRequiresMatchingRefreshSecret(t *testing.T) {
 		t.Fatalf("unexpected refresh token shape %q", validCookie.Value)
 	}
 
-	forged := &http.Cookie{Name: ctx.authServiceCookieName(), Value: sessionID + ".wrong-secret"} //nolint:gosec // 请求侧伪造 cookie，Secure/HttpOnly/SameSite 只约束响应里的 Set-Cookie
+	forged := &http.Cookie{Name: testCookieName(), Value: sessionID + ".wrong-secret"} //nolint:gosec // 请求侧伪造 cookie，Secure/HttpOnly/SameSite 只约束响应里的 Set-Cookie
 	forgedReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/auth/logout", nil)
 	forgedReq.AddCookie(forged)
 	forgedRec := httptest.NewRecorder()
@@ -469,7 +467,6 @@ func TestAccountDeletionClearsAssociatedData(t *testing.T) {
 	updateSystemSettings(t, ctx, ownerSession.AccessToken, `{"publicRegistrationEnabled":true}`)
 
 	memberSession, memberCookie := registerUser(t, ctx)
-	member := findUserByUsername(t, ctx, "member")
 
 	uploadReq := newAvatarUploadRequest(t, memberSession.AccessToken, func(writer *multipart.Writer) {
 		part, err := writer.CreateFormFile("avatar", "avatar.png")
@@ -506,9 +503,6 @@ func TestAccountDeletionClearsAssociatedData(t *testing.T) {
 		t.Fatalf("expected delete status %d, got %d: %s", http.StatusOK, deleteRec.Code, deleteRec.Body.String())
 	}
 
-	if _, err := ctx.identityService.GetUserByID(context.Background(), member.ID); !errors.Is(err, identity.ErrUserNotFound) {
-		t.Fatalf("GetUserByID after delete error = %v, want ErrUserNotFound", err)
-	}
 	assertUnauthorizedMeAndRefresh(t, ctx, memberSession.AccessToken, memberCookie)
 
 	loginReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/auth/login", strings.NewReader(memberLoginPayload))
@@ -590,8 +584,8 @@ func TestManagedUserResponsesEncodeEmptySlicesAsJSONArrays(t *testing.T) {
 		t.Fatalf("expected empty actions to encode as JSON array, got %s", listRec.Body.String())
 	}
 	createRec := createManagedUser(t, ctx, ownerSession.AccessToken, memberCreatePayload)
-	if createRec.Actions == nil || len(createRec.Actions) != 0 {
-		t.Fatalf("expected created user actions to encode as empty array, got %+v", createRec.Actions)
+	if !slices.Equal(createRec.Actions, []string{"update", "disable"}) {
+		t.Fatalf("expected update and disable actions for the new user, got %+v", createRec.Actions)
 	}
 }
 
@@ -626,6 +620,9 @@ func TestManagedUserResponsesIncludeLastActiveAt(t *testing.T) {
 		if item.ID != created.ID {
 			continue
 		}
+		if !slices.Equal(item.Actions, created.Actions) {
+			t.Fatalf("list actions = %v, created actions = %v", item.Actions, created.Actions)
+		}
 		if item.LastActiveAt == nil {
 			t.Fatalf("expected logged-in managed user to have a last active time, got %+v", item)
 		}
@@ -635,7 +632,7 @@ func TestManagedUserResponsesIncludeLastActiveAt(t *testing.T) {
 	t.Fatalf("expected to find managed user %d in list response", created.ID)
 }
 
-// The paging default lives in identity.normalizeListParams, not in the handler. This
+// The paging default lives in account.normalizeListParams, not in the handler. This
 // locks the wire answer for both the absent and the malformed case so a second default
 // sneaking back into parsePositiveIntQuery cannot go unnoticed.
 func TestManagementUserListAppliesDefaultPaging(t *testing.T) {
@@ -696,7 +693,7 @@ func TestSPAFallbackAndGzipStillWork(t *testing.T) {
 // request that is invalid in two ways at once.
 //
 // Setup and registration deliberately have no username pre-check in their handlers:
-// auth.ValidateNewAccount owns the order so the rule cannot drift between entry points.
+// account.ValidateNewAccount owns the order so the rule cannot drift between entry points.
 // This test is what fails if the check is ever moved back into the transport layer,
 // dropped, or allowed to run after the password hash.
 func TestAccountCreationRejectsBlankUsernameBeforePassword(t *testing.T) {
@@ -749,44 +746,40 @@ func newTestContext(t *testing.T) *testContext {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	ctx := &testContext{logStream: logStream, dataDir: dataDir}
-	var dispatcher *Dispatcher
-	var installationService *installation.Service
+	dispatcher := NewDispatcher()
 
 	buildAPI := func(runtime *database.Runtime) http.Handler {
 		store := runtime.Store
-		runtimeAuthz := authorization.NewService()
-		runtimeIdentity := identity.NewService(store)
-		runtimePolicies := accountpolicies.NewService(store)
-		runtimeSetup := setup.NewService(store)
+
+		avatars := avatar.New(dataDir)
+		accounts := account.NewService(store, avatars)
+
 		runtimeAuth := auth.NewService(auth.Options{
 			Secret:             []byte("test-secret"),
 			TTL:                time.Hour,
 			RefreshIdleTTL:     7 * 24 * time.Hour,
 			RefreshAbsoluteTTL: 30 * 24 * time.Hour,
-		}, store, runtimeIdentity, runtimeAuthz, runtimePolicies)
-		ctx.authService = runtimeAuth
-		ctx.identityService = runtimeIdentity
-		ctx.policiesService = runtimePolicies
-		ctx.setupService = runtimeSetup
-		return NewAPIHandlerWithOptions(HandlerOptions{
-			Logger:          logger,
-			LogStream:       logStream,
-			Auth:            runtimeAuth,
-			Authorization:   runtimeAuthz,
-			Identity:        runtimeIdentity,
-			Setup:           runtimeSetup,
-			Installation:    installationService,
-			AccountPolicies: runtimePolicies,
-			Avatars:         avatar.New(dataDir),
-			LogAPIRequests:  false,
+		}, store)
+
+		ctx.accounts = accounts
+
+		return NewInstalledAPI(InstalledOptions{
+			Logger:    logger,
+			LogStream: logStream,
+			Auth:      runtimeAuth,
+			Cookie:    NewRefreshCookie("", []byte("test-secret"), 30*24*time.Hour),
+
+			Accounts: accounts,
+			Avatars:  avatars,
 		})
 	}
 
 	installationService, err := installation.New(context.Background(), installation.Options{
 		DataDir:        dataDir,
 		SelectionStore: database.NewSelectionStore(dataDir),
-		Publish: func(runtime *database.Runtime) {
-			dispatcher.Publish(buildAPI(runtime))
+		PrepareRuntime: func(_ context.Context, runtime *database.Runtime) (func(context.Context), error) {
+			handler := buildAPI(runtime)
+			return func(context.Context) { dispatcher.Publish(handler) }, nil
 		},
 	})
 	if err != nil {
@@ -798,19 +791,12 @@ func newTestContext(t *testing.T) *testContext {
 		}
 	})
 
-	bootstrap := NewBootstrapAPIHandler(BootstrapOptions{
-		Logger:         logger,
-		Installation:   installationService,
-		LogAPIRequests: false,
-	})
-	dispatcher = NewDispatcher(os.DirFS(distDir), bootstrap)
-
-	ctx.handler = dispatcher
+	ctx.handler = NewHandler(os.DirFS(distDir), installationService, dispatcher, logger, false)
 	return ctx
 }
 
-func (ctx *testContext) authServiceCookieName() string {
-	return auth.ResolveRefreshCookieName(auth.Options{Secret: []byte("test-secret")})
+func testCookieName() string {
+	return NewRefreshCookie("", []byte("test-secret"), 30*24*time.Hour).name
 }
 
 func performSetup(t *testing.T, ctx *testContext) (sessionResponse, *http.Cookie) {
@@ -835,7 +821,7 @@ func performSetup(t *testing.T, ctx *testContext) (sessionResponse, *http.Cookie
 
 	var envelope testSuccessEnvelope[sessionResponse]
 	decodeJSONResponse(t, loginRec.Body.Bytes(), &envelope)
-	return envelope.Data, findCookie(loginRec.Result().Cookies(), ctx.authServiceCookieName())
+	return envelope.Data, findCookie(loginRec.Result().Cookies(), testCookieName())
 }
 
 func updateSystemSettings(t *testing.T, ctx *testContext, token string, payload string) {
@@ -879,7 +865,7 @@ func registerUser(t *testing.T, ctx *testContext) (sessionResponse, *http.Cookie
 
 	var envelope testSuccessEnvelope[sessionResponse]
 	decodeJSONResponse(t, rec.Body.Bytes(), &envelope)
-	return envelope.Data, findCookie(rec.Result().Cookies(), ctx.authServiceCookieName())
+	return envelope.Data, findCookie(rec.Result().Cookies(), testCookieName())
 }
 
 func loginUser(t *testing.T, ctx *testContext) *http.Cookie {
@@ -894,7 +880,7 @@ func loginUser(t *testing.T, ctx *testContext) *http.Cookie {
 		t.Fatalf("expected status %d, got %d: %s", http.StatusOK, rec.Code, rec.Body.String())
 	}
 
-	cookie := findCookie(rec.Result().Cookies(), ctx.authServiceCookieName())
+	cookie := findCookie(rec.Result().Cookies(), testCookieName())
 	if cookie == nil {
 		t.Fatal("login response is missing the session cookie")
 	}
@@ -919,20 +905,20 @@ func createManagedUser(t *testing.T, ctx *testContext, token string, payload str
 	return envelope.Data
 }
 
-func findUserByUsername(t *testing.T, ctx *testContext, username string) identity.User {
+func findUserByUsername(t *testing.T, ctx *testContext, username string) account.User {
 	t.Helper()
 
-	list, err := ctx.identityService.ListUsers(context.Background(), identity.ListUsersParams{Query: username, Page: 1, PageSize: 20})
+	list, err := ctx.accounts.ListManagedUsers(context.Background(), account.User{}, account.ListUsersParams{Query: username, Page: 1, PageSize: 20})
 	if err != nil {
 		t.Fatalf("failed to list users: %v", err)
 	}
 	for _, item := range list.Items {
 		if item.Username == username {
-			return item
+			return item.User
 		}
 	}
 	t.Fatalf("user %q not found", username)
-	return identity.User{}
+	return account.User{}
 }
 
 func assertUnauthorizedMeAndRefresh(t *testing.T, ctx *testContext, accessToken string, refreshCookie *http.Cookie) {

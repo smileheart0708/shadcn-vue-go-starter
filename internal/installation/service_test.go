@@ -11,9 +11,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"main/internal/account"
 	"main/internal/database"
 	"main/internal/database/dialect"
-	"main/internal/identity"
 	"main/internal/setup"
 )
 
@@ -26,8 +26,8 @@ func TestCompleteSelectsSQLiteAndPublishesRuntime(t *testing.T) {
 	service, err := New(context.Background(), Options{
 		DataDir:        dataDir,
 		SelectionStore: selectionStore,
-		Publish: func(*database.Runtime) {
-			published.Add(1)
+		PrepareRuntime: func(context.Context, *database.Runtime) (func(context.Context), error) {
+			return func(context.Context) { published.Add(1) }, nil
 		},
 	})
 	if err != nil {
@@ -121,7 +121,7 @@ func TestCompleteRejectsInvalidAdminBeforePersistingSelection(t *testing.T) {
 		Password: "short",
 		Database: &DatabaseInput{Driver: database.DriverSQLite},
 	})
-	if !errors.Is(err, identity.ErrUsernameRequired) {
+	if !errors.Is(err, account.ErrUsernameRequired) {
 		t.Fatalf("Complete() error = %v, want ErrUsernameRequired", err)
 	}
 	if _, configured, loadErr := selectionStore.Load(); loadErr != nil || configured {
@@ -252,7 +252,11 @@ func TestNewReopensCompletedInstallation(t *testing.T) {
 		t.Fatalf("selection configured = %t, error = %v; SQLite must reopen from the default file alone", configured, loadErr)
 	}
 
+	published := 0
 	reopened, err := New(context.Background(), Options{
+		PrepareRuntime: func(context.Context, *database.Runtime) (func(context.Context), error) {
+			return func(context.Context) { published++ }, nil
+		},
 		DataDir:        dataDir,
 		SelectionStore: selectionStore,
 	})
@@ -264,6 +268,9 @@ func TestNewReopensCompletedInstallation(t *testing.T) {
 			t.Fatalf("reopened Close() error = %v", closeErr)
 		}
 	})
+	if published != 1 {
+		t.Fatalf("restored API published %d times", published)
+	}
 	state := reopened.State()
 	if state.Phase != PhaseCompleted || state.OwnerUserID == nil {
 		t.Fatalf("reopened state = %+v, want completed installation", state)
@@ -303,8 +310,8 @@ func TestConcurrentCompleteRunsOnce(t *testing.T) {
 	service, err := New(context.Background(), Options{
 		DataDir:        dataDir,
 		SelectionStore: database.NewSelectionStore(dataDir),
-		Publish: func(*database.Runtime) {
-			published.Add(1)
+		PrepareRuntime: func(context.Context, *database.Runtime) (func(context.Context), error) {
+			return func(context.Context) { published.Add(1) }, nil
 		},
 	})
 	if err != nil {
@@ -360,11 +367,8 @@ func TestCompleteAbortsWhenPrepareRuntimeFails(t *testing.T) {
 	service, err := New(context.Background(), Options{
 		DataDir:        dataDir,
 		SelectionStore: database.NewSelectionStore(dataDir),
-		PrepareRuntime: func(context.Context, *database.Runtime) error {
-			return prepareErr
-		},
-		Publish: func(*database.Runtime) {
-			published.Add(1)
+		PrepareRuntime: func(context.Context, *database.Runtime) (func(context.Context), error) {
+			return func(context.Context) { published.Add(1) }, prepareErr
 		},
 	})
 	if err != nil {
@@ -408,12 +412,9 @@ func TestPrepareRuntimeRunsOnceBeforePublish(t *testing.T) {
 	service, err := New(context.Background(), Options{
 		DataDir:        dataDir,
 		SelectionStore: database.NewSelectionStore(dataDir),
-		PrepareRuntime: func(context.Context, *database.Runtime) error {
+		PrepareRuntime: func(context.Context, *database.Runtime) (func(context.Context), error) {
 			steps = append(steps, "prepare")
-			return nil
-		},
-		Publish: func(*database.Runtime) {
-			steps = append(steps, "publish")
+			return func(context.Context) { steps = append(steps, "publish") }, nil
 		},
 	})
 	if err != nil {
@@ -453,8 +454,8 @@ func TestNewAbortsWhenPrepareRuntimeFails(t *testing.T) {
 	_, err = New(context.Background(), Options{
 		DataDir:        dataDir,
 		SelectionStore: database.NewSelectionStore(dataDir),
-		PrepareRuntime: func(context.Context, *database.Runtime) error {
-			return prepareErr
+		PrepareRuntime: func(context.Context, *database.Runtime) (func(context.Context), error) {
+			return nil, prepareErr
 		},
 	})
 	if !errors.Is(err, prepareErr) {
@@ -518,5 +519,90 @@ func TestPostgreSQLDSNErrorDoesNotLeakPassword(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "secret") {
 		t.Fatalf("error leaks credentials: %v", err)
+	}
+}
+
+func TestCloseWaitsForInstallationPublication(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	publishing := make(chan struct{})
+	release := make(chan struct{})
+	service, err := New(t.Context(), Options{DataDir: dir, SelectionStore: database.NewSelectionStore(dir),
+		PrepareRuntime: func(context.Context, *database.Runtime) (func(context.Context), error) {
+			return func(context.Context) { close(publishing); <-release }, nil
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	complete := make(chan error, 1)
+	go func() {
+		_, err := service.Complete(t.Context(), CompleteInput{Username: "owner", Password: "owner1234", Database: &DatabaseInput{Driver: database.DriverSQLite}})
+		complete <- err
+	}()
+	select {
+	case <-publishing:
+	case err := <-complete:
+		t.Fatalf("setup finished before publication: %v", err)
+	}
+	started := make(chan struct{})
+	closed := make(chan error, 1)
+	go func() { close(started); closed <- service.Close() }()
+	<-started
+	phase := service.State().Phase
+	close(release)
+	if err := <-complete; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	if phase != PhaseFinalizationRequired {
+		t.Fatalf("phase during publication = %v", phase)
+	}
+	if _, err := service.Complete(t.Context(), CompleteInput{}); err == nil {
+		t.Fatal("closed installation accepted another setup")
+	}
+}
+
+func TestCompletePublishesPreviouslyCommittedOwner(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dir := t.TempDir()
+	published := 0
+	service, err := New(ctx, Options{
+		DataDir: dir, SelectionStore: database.NewSelectionStore(dir),
+		PrepareRuntime: func(context.Context, *database.Runtime) (func(context.Context), error) {
+			return func(context.Context) { published++ }, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := service.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := service.configureDatabase(ctx, &DatabaseInput{Driver: database.DriverSQLite}); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := setup.PrepareOwner(ctx, "first", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Commit directly to reproduce a durable owner whose caller missed the acknowledgement.
+	want, err := service.runtime.Store.CompleteInitialOwner(ctx, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		_, err := service.Complete(ctx, CompleteInput{Username: "second", Password: "password123"})
+		if !errors.Is(err, setup.ErrAlreadyCompleted) {
+			t.Fatalf("retry error = %v", err)
+		}
+	}
+	state := service.State()
+	if published != 1 || state.Phase != PhaseCompleted || state.OwnerUserID == nil || *state.OwnerUserID != want.OwnerID || state.CompletedAt == nil || !state.CompletedAt.Equal(want.CompletedAt) {
+		t.Fatalf("published = %d, recovered state = %+v, want %+v", published, state, want)
 	}
 }

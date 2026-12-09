@@ -1,4 +1,4 @@
-package auth
+package password
 
 import (
 	"context"
@@ -14,7 +14,7 @@ const legacyPasswordFixture = "$argon2id$v=19$m=65536,t=3,p=2$AAECAwQFBgcICQoLDA
 func TestVerifyStoredPasswordProfiles(t *testing.T) {
 	t.Parallel()
 
-	current, err := HashPassword(t.Context(), "password123")
+	current, err := Hash(t.Context(), "password123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,13 +95,13 @@ func TestPasswordQueueRejectsOverflow(t *testing.T) {
 		results := make(chan error, passwordMaxWaiters)
 		for range passwordMaxWaiters {
 			go func() {
-				_, err := HashPassword(ctx, "password123")
+				_, err := Hash(ctx, "password123")
 				results <- err
 			}()
 		}
 		synctest.Wait()
-		if _, err := HashPassword(t.Context(), "password123"); !errors.Is(err, ErrPasswordHashBusy) {
-			t.Fatalf("full queue returned %v, want ErrPasswordHashBusy", err)
+		if _, err := Hash(t.Context(), "password123"); !errors.Is(err, ErrBusy) {
+			t.Fatalf("full queue returned %v, want ErrBusy", err)
 		}
 		cancel()
 		for range passwordMaxWaiters {

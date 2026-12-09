@@ -3,8 +3,6 @@ package authorization
 import (
 	"slices"
 	"testing"
-
-	"main/internal/identity"
 )
 
 // expectedPolicyDerived is the set of capabilities that are granted from
@@ -36,8 +34,8 @@ func TestCapabilityCatalogHasNoDuplicates(t *testing.T) {
 func TestRoleMatrixUsesDeclaredRolesAndCapabilities(t *testing.T) {
 	t.Parallel()
 
-	declaredRoles := make(map[string]struct{}, len(identity.Roles()))
-	for _, role := range identity.Roles() {
+	declaredRoles := make(map[string]struct{}, len(Roles()))
+	for _, role := range Roles() {
 		declaredRoles[role.Key] = struct{}{}
 	}
 
@@ -48,13 +46,13 @@ func TestRoleMatrixUsesDeclaredRolesAndCapabilities(t *testing.T) {
 
 	for role := range declaredRoles {
 		if _, granted := roleCapabilities[role]; !granted {
-			t.Fatalf("role %q is declared in identity.Roles() but has no matrix entry", role)
+			t.Fatalf("role %q is declared in Roles() but has no matrix entry", role)
 		}
 	}
 
 	for role, capabilities := range roleCapabilities {
 		if _, known := declaredRoles[role]; !known {
-			t.Fatalf("role %q is not declared in identity.Roles()", role)
+			t.Fatalf("role %q is not declared in Roles()", role)
 		}
 
 		seen := make(map[Capability]struct{}, len(capabilities))

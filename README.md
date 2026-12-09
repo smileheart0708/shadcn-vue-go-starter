@@ -58,7 +58,9 @@ go build .
 
 ## 目录与扩展方式
 
-- `internal/`：后端领域服务、数据库、HTTP API、认证和基础设施。
+- `main.go` 管进程生命周期，`application.go` 把数据库、领域服务与 HTTP 路由装配在一起。
+- `internal/httpapi` 管路由、请求解析、Cookie 和响应。账号管理、自助删除、头像替换和注册策略由 `internal/account` 执行，`internal/authorization` 提供角色与 capability 规则。
+- `internal/auth` 管认证、会话轮换与撤销。公开注册在同一事务内创建账号、凭据和首个会话；管理员建号只创建账号与凭据。密码校验和哈希预算由 `internal/password` 统一管理。
 - `internal/database/` 分为方言适配、迁移执行器、仓储实现和本机数据库选择文件；`internal/installation/` 负责首次安装协调、候选数据库生命周期和完成后发布完整应用。
 - `web/src/views/`：页面；`web/src/components/`：可复用组件；`web/src/lib/api/`：前端 API 客户端；`web/src/locales/`：多语言资源。
 - 新领域功能应同时明确后端边界、API 契约、前端状态和页面职责；不要为了兼容旧结构增加包装层。

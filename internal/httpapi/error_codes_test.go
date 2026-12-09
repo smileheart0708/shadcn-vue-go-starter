@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"main/internal/auth"
-	"main/internal/identity"
+	"main/internal/account"
+	"main/internal/password"
 )
 
 // TestErrorCodesMatchFrontendLocale is the only place the backend/frontend error
@@ -90,7 +90,7 @@ func TestPasswordHashOverloadReturns503(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/auth/login", nil)
-	writeDomainError(rec, req, fmt.Errorf("auth: verify password: %w", auth.ErrPasswordHashBusy))
+	writeDomainError(rec, req, fmt.Errorf("auth: verify password: %w", password.ErrBusy))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 for an exhausted hash queue, got %d", rec.Code)
 	}
@@ -125,22 +125,22 @@ func TestWriteDomainErrorMapsWrappedErrors(t *testing.T) {
 	}{
 		{
 			name: "wrapped domain error",
-			err:  fmt.Errorf("store: %w", identity.ErrUsernameTaken),
+			err:  fmt.Errorf("store: %w", account.ErrUsernameTaken),
 			want: CodeUsernameTaken,
 		},
 		{
 			name: "email-shaped username",
-			err:  identity.ErrUsernameInvalid,
+			err:  account.ErrUsernameInvalid,
 			want: CodeUsernameInvalid,
 		},
 		{
 			name: "malformed email",
-			err:  identity.ErrEmailInvalid,
+			err:  account.ErrEmailInvalid,
 			want: CodeEmailInvalid,
 		},
 		{
 			name: "missing user keeps the table entry",
-			err:  identity.ErrUserNotFound,
+			err:  account.ErrUserNotFound,
 			want: CodeUserNotFound,
 		},
 		{
@@ -175,12 +175,12 @@ func TestWriteOwnAccountErrorTreatsMissingRowAsDeadSession(t *testing.T) {
 	}{
 		{
 			name: "own row vanished means the session lost its user",
-			err:  fmt.Errorf("identity: lookup: %w", identity.ErrUserNotFound),
+			err:  fmt.Errorf("account: lookup: %w", account.ErrUserNotFound),
 			want: CodeUnauthorized,
 		},
 		{
 			name: "other domain errors keep their code",
-			err:  identity.ErrEmailTaken,
+			err:  account.ErrEmailTaken,
 			want: CodeEmailTaken,
 		},
 		{

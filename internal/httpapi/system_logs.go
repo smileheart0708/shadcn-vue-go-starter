@@ -26,7 +26,7 @@ func (api *API) streamSystemLogsHandler(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	actor, authenticated := api.requireActor(w, r)
+	actor, authenticated := requireActor(w, r)
 	if !authenticated {
 		return
 	}
@@ -102,7 +102,7 @@ func (api *API) systemLogStreamStillAuthorized(ctx context.Context, actor auth.A
 		return false
 	}
 
-	if !api.authorization.HasCapability(current.Authorization.Capabilities, authorization.CapabilityManagementSystemLogsRead) {
+	if !current.Authorization.Allows(authorization.CapabilityManagementSystemLogsRead) {
 		api.loggerOrDefault().WarnContext(ctx, "system log stream permission revoked", "user_id", actor.User.ID)
 		return false
 	}

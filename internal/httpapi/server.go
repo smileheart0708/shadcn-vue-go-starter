@@ -1,85 +1,74 @@
 package httpapi
 
 import (
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
-	"main/internal/accountpolicies"
+	"main/internal/account"
 	"main/internal/auth"
-	"main/internal/authorization"
 	"main/internal/avatar"
-	"main/internal/identity"
 	"main/internal/installation"
 	"main/internal/logging"
-	"main/internal/setup"
 )
 
-type HandlerOptions struct {
-	Logger          *slog.Logger
-	LogStream       *logging.Stream
-	Auth            *auth.Service
-	Authorization   *authorization.Service
-	Identity        *identity.Service
-	Setup           *setup.Service
-	Installation    *installation.Service
-	AccountPolicies *accountpolicies.Service
-	Avatars         *avatar.Store
-	LogAPIRequests  bool
+type API struct {
+	cookie      RefreshCookie
+	auth        *auth.Service
+	accounts    *account.Service
+	avatars     *avatar.Store
+	logger      *slog.Logger
+	logStream   *logging.Stream
+	authLimiter *authRateLimiter
 }
 
-func NewAPIHandlerWithOptions(options HandlerOptions) http.Handler {
+type InstalledOptions struct {
+	Cookie    RefreshCookie
+	Logger    *slog.Logger
+	LogStream *logging.Stream
+	Auth      *auth.Service
+	Accounts  *account.Service
+	Avatars   *avatar.Store
+}
+
+func NewInstalledAPI(options InstalledOptions) http.Handler {
 	logger := options.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 
 	apiService := &API{
-		auth:          options.Auth,
-		authorization: options.Authorization,
-		identities:    options.Identity,
-		setup:         options.Setup,
-		installation:  options.Installation,
-		policies:      options.AccountPolicies,
-		avatars:       options.Avatars,
-		logger:        logger,
-		logStream:     options.LogStream,
-		authLimiter:   newAuthRateLimiter(),
+		cookie:      options.Cookie,
+		auth:        options.Auth,
+		accounts:    options.Accounts,
+		avatars:     options.Avatars,
+		logger:      logger,
+		logStream:   options.LogStream,
+		authLimiter: newAuthRateLimiter(),
 	}
 
-	return newAPIRouter(apiService, logger, options.LogAPIRequests)
+	return installedRoutes(apiService)
 }
 
-// newAPIRouter is the composition root for the full API. It declares the cross-domain
-// access gates (setup, then auth) once, so a protected route cannot be registered
-// without them; each domain registrar only maps paths to handlers and the capability
-// that action requires.
-func newAPIRouter(api *API, logger *slog.Logger, logRequests bool) chi.Router {
+// NewHandler keeps installation routes reachable throughout the process lifetime.
+func NewHandler(assets fs.FS, install *installation.Service, dispatch *Dispatcher, logger *slog.Logger, logRequests bool) http.Handler {
 	r := chi.NewRouter()
 	r.Use(withErrorLogger(logger))
 	if logRequests {
 		r.Use(requestLogger(logger))
 	}
-
-	registerSharedRoutes(r, api)
-	registerPublicAuthRoutes(r, api)
-	registerPublicAvatarRoute(r, api)
-
-	r.Group(func(r chi.Router) {
-		r.Use(RequireSetupCompleted(api.setup))
-		registerAuthFlowRoutes(r, api)
-
-		r.Group(func(r chi.Router) {
-			r.Use(RequireAuth(api.auth))
-			registerSessionRoutes(r, api)
-			registerAccountRoutes(r, api)
-			registerManagementRoutes(r, api)
-			registerSystemRoutes(r, api)
-		})
+	registerInstallRoutes(r, installHandler{service: install})
+	r.NotFound(dispatch.ServeHTTP)
+	spa := newSPAHandler(assets)
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if isAPIRequest(req.URL.Path) {
+			r.ServeHTTP(w, req)
+			return
+		}
+		spa.ServeHTTP(w, req)
 	})
-
-	return r
 }
 
 func healthz(w http.ResponseWriter, _ *http.Request) {

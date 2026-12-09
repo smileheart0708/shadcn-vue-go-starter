@@ -1,8 +1,10 @@
-package identity
+package account
 
 import (
 	"slices"
 	"testing"
+
+	"main/internal/authorization"
 )
 
 // TestStatusesMatchTheServiceVocabulary pins the two properties the generated frontend
@@ -45,10 +47,10 @@ func TestManagedUserActionsStayInsideTheCatalog(t *testing.T) {
 	t.Parallel()
 
 	catalog := AllManagedUserActions()
-	owner := ManagedUserTarget{UserID: 1, Role: RoleOwner, Status: StatusActive}
+	owner := ManagedUserTarget{UserID: 1, Role: authorization.RoleOwner, Status: StatusActive}
 
 	for _, status := range Statuses() {
-		actions := ManagedUserActions(owner, ManagedUserTarget{UserID: 2, Role: RoleUser, Status: status})
+		actions := ManagedUserActions(owner, ManagedUserTarget{UserID: 2, Role: authorization.RoleUser, Status: status})
 		if len(actions) == 0 {
 			t.Fatalf("owner has no action left against a %q target", status)
 		}

@@ -8,10 +8,8 @@ package store
 
 import (
 	"github.com/uptrace/bun"
-	"main/internal/accountpolicies"
+	"main/internal/account"
 	"main/internal/auth"
-	"main/internal/identity"
-	"main/internal/setup"
 )
 
 // singletonRowID is the primary key of the single-row tables
@@ -39,9 +37,7 @@ func New(db *bun.DB, driver dialectRules) *Store {
 }
 
 var (
-	_ identity.Repository        = (*Store)(nil)
-	_ auth.SessionRepository     = (*Store)(nil)
-	_ auth.JWTSecretRepository   = (*Store)(nil)
-	_ setup.Repository           = (*Store)(nil)
-	_ accountpolicies.Repository = (*Store)(nil)
+	_ account.Repository       = (*Store)(nil)
+	_ auth.Repository          = (*Store)(nil)
+	_ auth.JWTSecretRepository = (*Store)(nil)
 )
