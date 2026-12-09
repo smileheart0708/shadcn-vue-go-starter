@@ -10,6 +10,7 @@ import (
 
 	"github.com/uptrace/bun"
 	"main/internal/auth"
+	"main/internal/identity"
 )
 
 func (s *Store) CreateSession(ctx context.Context, session auth.Session) error {
@@ -68,22 +69,40 @@ func (s *Store) RevokeSession(ctx context.Context, sessionID string, reason stri
 
 func (s *Store) UpdatePasswordAndRevokeSessions(ctx context.Context, userID int64, passwordHash string, changedAt time.Time) error {
 	return s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if _, credentialErr := tx.NewUpdate().
+		credentialResult, credentialErr := tx.NewUpdate().
 			Model((*credentialRow)(nil)).
 			Set("password_hash = ?", passwordHash).
 			Set("password_changed_at = ?", unixSeconds(changedAt)).
 			Set("updated_at = ?", unixSeconds(changedAt)).
 			Where("user_id = ?", userID).
-			Exec(ctx); credentialErr != nil {
+			Exec(ctx)
+		if credentialErr != nil {
 			return fmt.Errorf("auth: update password credential: %w", credentialErr)
 		}
-		if _, versionErr := tx.NewUpdate().
+		credentialAffected, rowsErr := credentialResult.RowsAffected()
+		if rowsErr != nil {
+			return fmt.Errorf("auth: inspect password credential update: %w", rowsErr)
+		}
+		if credentialAffected == 0 {
+			// The caller just read this user's credential, so zero rows means it vanished
+			// mid-flight. Report not-found instead of claiming the password changed.
+			return identity.ErrUserNotFound
+		}
+		versionResult, versionErr := tx.NewUpdate().
 			Model((*userRow)(nil)).
 			Set("security_version = security_version + 1").
 			Set("updated_at = ?", unixSeconds(changedAt)).
 			Where("id = ?", userID).
-			Exec(ctx); versionErr != nil {
+			Exec(ctx)
+		if versionErr != nil {
 			return fmt.Errorf("auth: bump security version: %w", versionErr)
+		}
+		versionAffected, versionRowsErr := versionResult.RowsAffected()
+		if versionRowsErr != nil {
+			return fmt.Errorf("auth: inspect security version update: %w", versionRowsErr)
+		}
+		if versionAffected == 0 {
+			return identity.ErrUserNotFound
 		}
 		if revokeErr := revokeActiveSessions(ctx, tx, userID, "password_changed", changedAt); revokeErr != nil {
 			return fmt.Errorf("auth: revoke sessions after password change: %w", revokeErr)

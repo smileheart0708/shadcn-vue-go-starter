@@ -357,6 +357,95 @@ func TestListAvatarPathsTracksUserReferences(t *testing.T) {
 	}
 }
 
+// The authentication path re-reads the user on every request through GetUserBasicByID,
+// which must not pay for the LastActiveAt subquery that ListUsers needs. Pin the
+// difference: the full read reports activity, the basic read leaves it nil.
+func TestGetUserBasicByIDOmitsLastActivity(t *testing.T) {
+	t.Parallel()
+
+	repository := newTestStore(t)
+	ctx := context.Background()
+
+	created, err := repository.CreateUser(ctx, identity.CreateUserParams{
+		Username:     "alice",
+		PasswordHash: "hash",
+		Role:         identity.RoleUser,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser() error = %v", err)
+	}
+	lastUsedAt := time.Now().UTC().Add(-time.Minute)
+	if err := repository.CreateSession(ctx, auth.Session{
+		ID:               "alice-session",
+		UserID:           created.ID,
+		RefreshTokenHash: "hash",
+		CreatedAt:        lastUsedAt,
+		LastUsedAt:       lastUsedAt,
+		ExpiresAt:        lastUsedAt.Add(time.Hour),
+		IdleExpiresAt:    lastUsedAt.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("CreateSession() error = %v", err)
+	}
+
+	full, err := repository.GetUserByID(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetUserByID() error = %v", err)
+	}
+	if full.LastActiveAt == nil {
+		t.Fatal("GetUserByID().LastActiveAt = nil, want the session activity timestamp")
+	}
+
+	basic, err := repository.GetUserBasicByID(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetUserBasicByID() error = %v", err)
+	}
+	if basic.LastActiveAt != nil {
+		t.Fatalf("GetUserBasicByID().LastActiveAt = %v, want nil", basic.LastActiveAt)
+	}
+	if basic.ID != created.ID || basic.Username != created.Username || basic.Role != created.Role || basic.Status != created.Status {
+		t.Fatalf("GetUserBasicByID() = %+v, want the user's own fields", basic)
+	}
+	if _, err := repository.GetUserBasicByID(ctx, created.ID+1000); !errors.Is(err, identity.ErrUserNotFound) {
+		t.Fatalf("GetUserBasicByID(missing) error = %v, want ErrUserNotFound", err)
+	}
+}
+
+// A password change must not report success when the credential row is gone. Deleting it
+// underneath the update is the only way to exercise the RowsAffected guard, and the
+// rollback must leave security_version untouched.
+func TestUpdatePasswordAndRevokeSessionsReportsMissingCredential(t *testing.T) {
+	t.Parallel()
+
+	repository := newTestStore(t)
+	ctx := context.Background()
+
+	created, err := repository.CreateUser(ctx, identity.CreateUserParams{
+		Username:     "alice",
+		PasswordHash: "hash",
+		Role:         identity.RoleUser,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser() error = %v", err)
+	}
+
+	if _, err := repository.db.NewDelete().Model((*credentialRow)(nil)).Where("user_id = ?", created.ID).Exec(ctx); err != nil {
+		t.Fatalf("delete credential: %v", err)
+	}
+
+	err = repository.UpdatePasswordAndRevokeSessions(ctx, created.ID, "new-hash", time.Now().UTC())
+	if !errors.Is(err, identity.ErrUserNotFound) {
+		t.Fatalf("UpdatePasswordAndRevokeSessions() error = %v, want ErrUserNotFound", err)
+	}
+
+	user, err := repository.GetUserByID(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetUserByID() error = %v", err)
+	}
+	if user.SecurityVersion != 1 {
+		t.Fatalf("security_version = %d, want 1 (the bump must roll back)", user.SecurityVersion)
+	}
+}
+
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
 

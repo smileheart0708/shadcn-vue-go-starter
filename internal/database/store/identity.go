@@ -68,6 +68,14 @@ func (s *Store) GetUserByID(ctx context.Context, userID int64) (identity.User, e
 	return s.getUser(ctx, s.db, userID)
 }
 
+// GetUserBasicByID reads the user's own columns without the correlated
+// MAX(auth_sessions.last_used_at) subquery that userColumns adds for ListUsers and the
+// management single-user view. Authentication re-reads the user on every request and
+// never reads LastActiveAt, so it uses this to skip that aggregate there.
+func (s *Store) GetUserBasicByID(ctx context.Context, userID int64) (identity.User, error) {
+	return s.getUserBasic(ctx, s.db, userID)
+}
+
 func (s *Store) GetAuthRecordByID(ctx context.Context, userID int64) (identity.AuthRecord, error) {
 	return s.getAuthRecord(ctx, s.db.NewRaw(authRecordQuery+"\nWHERE u.id = ?", userID))
 }
@@ -263,6 +271,24 @@ func (s *Store) getUser(ctx context.Context, idb bun.IDB, userID int64) (identit
 	}
 	if err != nil {
 		return identity.User{}, fmt.Errorf("identity: get user: %w", err)
+	}
+	return row.toDomain(), nil
+}
+
+// getUserBasic selects only the user's own columns, so LastActiveAt stays nil instead of
+// being computed by the userColumns subquery.
+func (s *Store) getUserBasic(ctx context.Context, idb bun.IDB, userID int64) (identity.User, error) {
+	row := new(userRow)
+	err := idb.NewSelect().
+		Model(row).
+		ColumnExpr("u.*").
+		Where("u.id = ?", userID).
+		Scan(ctx)
+	if errors.Is(err, sql.ErrNoRows) {
+		return identity.User{}, identity.ErrUserNotFound
+	}
+	if err != nil {
+		return identity.User{}, fmt.Errorf("identity: get user basic: %w", err)
 	}
 	return row.toDomain(), nil
 }

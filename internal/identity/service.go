@@ -119,6 +119,10 @@ type ListUsersResult struct {
 type Repository interface {
 	CreateUser(ctx context.Context, params CreateUserParams) (User, error)
 	GetUserByID(ctx context.Context, userID int64) (User, error)
+	// GetUserBasicByID reads the user without LastActiveAt. The authentication hot path
+	// re-reads the user on every request but never reads that field, so it must be able
+	// to skip the correlated activity subquery GetUserByID carries for ListUsers.
+	GetUserBasicByID(ctx context.Context, userID int64) (User, error)
 	GetAuthRecordByID(ctx context.Context, userID int64) (AuthRecord, error)
 	GetAuthRecordByIdentifier(ctx context.Context, identifier string) (AuthRecord, error)
 	UpdateProfile(ctx context.Context, userID int64, username string, email *string) (User, error)
@@ -168,6 +172,16 @@ func (s *Service) GetUserByID(ctx context.Context, userID int64) (User, error) {
 		return User{}, err
 	}
 	return repository.GetUserByID(ctx, userID)
+}
+
+// GetUserBasicByID is GetUserByID without the LastActiveAt subquery; see the repository
+// method for why the authentication path uses it.
+func (s *Service) GetUserBasicByID(ctx context.Context, userID int64) (User, error) {
+	repository, err := s.requireRepository()
+	if err != nil {
+		return User{}, err
+	}
+	return repository.GetUserBasicByID(ctx, userID)
 }
 
 func (s *Service) GetAuthRecordByID(ctx context.Context, userID int64) (AuthRecord, error) {

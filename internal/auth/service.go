@@ -567,7 +567,7 @@ func (s *Service) ParseAccessToken(token string) (Principal, error) {
 // the session is still valid, and killing a legitimate stream every ten minutes is not
 // the goal.
 func (s *Service) RevalidateActor(ctx context.Context, principal Principal) (Actor, error) {
-	user, err := s.identities.GetUserByID(ctx, principal.UserID)
+	user, err := s.identities.GetUserBasicByID(ctx, principal.UserID)
 	switch {
 	case errors.Is(err, identity.ErrUserNotFound):
 		return Actor{}, ErrInvalidToken
