@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -86,7 +87,7 @@ func (api *API) updateAvatarHandler(w http.ResponseWriter, r *http.Request) {
 func (api *API) readAvatarUpload(ctx context.Context, w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxAvatarUploadBodySize)
 
-	file, _, err := r.FormFile("avatar")
+	file, header, err := r.FormFile("avatar")
 	if err != nil {
 		return nil, err
 	}
@@ -96,9 +97,16 @@ func (api *API) readAvatarUpload(ctx context.Context, w http.ResponseWriter, r *
 		}
 	}()
 
+	var data bytes.Buffer
+	if header.Size > 0 {
+		// Size is measured by multipart. ReadFrom also needs MinRead space to probe EOF.
+		data.Grow(int(min(header.Size, avatar.MaxFileSizeBytes+1)) + bytes.MinRead)
+	}
+
 	// Read one byte past the limit so the store reports ErrTooLarge instead of accepting
 	// a silently truncated image.
-	return io.ReadAll(io.LimitReader(file, avatar.MaxFileSizeBytes+1))
+	_, err = data.ReadFrom(io.LimitReader(file, avatar.MaxFileSizeBytes+1))
+	return data.Bytes(), err
 }
 
 // writeAvatarUploadError classifies the multipart mechanics. Rejections that come from

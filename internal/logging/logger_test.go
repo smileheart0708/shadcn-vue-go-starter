@@ -231,6 +231,31 @@ func TestStreamHandlerSanitizesAndRendersEntry(t *testing.T) {
 	}
 }
 
+func TestSanitizeLogText(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "normalized ASCII", input: "http request route=/api/users", want: "http request route=/api/users"},
+		{name: "ASCII whitespace", input: "  line\t one\r\nline two  ", want: "line one line two"},
+		{name: "Unicode whitespace", input: "café\u00a0请求", want: "café 请求"},
+		{name: "invalid UTF-8", input: string([]byte{'a', 0xff, 'b'}), want: string([]byte{'a', 0xff, 'b'})},
+		{name: "ASCII controls", input: "a\x00b\x7fc", want: "a\x00b\x7fc"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			if got := sanitizeLogText(test.input); got != test.want {
+				t.Fatalf("sanitizeLogText(%q) = %q, want %q", test.input, got, test.want)
+			}
+		})
+	}
+}
+
 func TestStreamHandlerRendersErrorValuesAsMessages(t *testing.T) {
 	t.Parallel()
 

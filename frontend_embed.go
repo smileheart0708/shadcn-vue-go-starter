@@ -3,11 +3,13 @@ package main
 import (
 	"embed"
 	"io/fs"
+
+	"main/internal/httpapi"
 )
 
 //go:embed web/dist
 var embeddedFrontendDist embed.FS
 
 func frontendFS() (fs.FS, error) {
-	return fs.Sub(embeddedFrontendDist, "web/dist")
+	return httpapi.EmbeddedFrontend(embeddedFrontendDist, "web/dist")
 }

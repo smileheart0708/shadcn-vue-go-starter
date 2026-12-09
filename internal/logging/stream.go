@@ -429,7 +429,7 @@ func (h *streamHandler) Handle(_ context.Context, record slog.Record) error {
 		if attr.hidden || attr.key == "" {
 			continue
 		}
-		parts = append(parts, fmt.Sprintf("%s=%s", attr.key, attr.value))
+		parts = append(parts, attr.key+"="+attr.value)
 	}
 
 	text := strings.TrimSpace(strings.Join(parts, " "))
@@ -595,7 +595,13 @@ func hiddenLogKey(key string) bool {
 }
 
 func sanitizeLogText(value string) string {
-	value = strings.ReplaceAll(value, "\r", " ")
-	value = strings.ReplaceAll(value, "\n", " ")
-	return strings.Join(strings.Fields(value), " ")
+	for index := 0; index < len(value); index++ {
+		current := value[index]
+		if current >= utf8.RuneSelf || current < 0x20 || current == 0x7f ||
+			current == ' ' && (index == 0 || index == len(value)-1 || value[index-1] == ' ') {
+			// Fields also folds CR/LF and Unicode whitespace while preserving invalid UTF-8 bytes.
+			return strings.Join(strings.Fields(value), " ")
+		}
+	}
+	return value
 }

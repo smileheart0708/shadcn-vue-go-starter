@@ -92,12 +92,15 @@ func (s *Store) GetAuthRecordByIdentifier(ctx context.Context, identifier string
 	// Accounts created before that rule existed may still hold an '@' in their username.
 	// They no longer resolve here and an administrator has to rename them; a fallback to
 	// the username column would reintroduce the ambiguous shape this branch removes.
-	column := "u.username"
+	var predicate string
 	if strings.Contains(identifier, "@") {
-		column = "u.email"
+		// Both planners need the partial index's nonempty-email condition to use it here.
+		predicate = s.dialect.CaseInsensitiveEqual("u.email") + " AND u.email IS NOT NULL AND u.email <> ''"
+	} else {
+		predicate = s.dialect.CaseInsensitiveEqual("u.username")
 	}
 
-	query := authRecordQuery + "\nWHERE " + s.dialect.CaseInsensitiveEqual(column) + "\nLIMIT 1"
+	query := authRecordQuery + "\nWHERE " + predicate + "\nLIMIT 1"
 	return s.getAuthRecord(ctx, s.db.NewRaw(query, identifier))
 }
 

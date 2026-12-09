@@ -2,7 +2,10 @@ package httpapi
 
 import (
 	"bytes"
+	"embed"
+	"io"
 	"io/fs"
+	"log/slog"
 	"mime"
 	"net/http"
 	"path"
@@ -13,6 +16,17 @@ import (
 
 type spaHandler struct {
 	fsys fs.FS
+}
+
+type embeddedFrontend struct{ fs.FS }
+
+// EmbeddedFrontend preserves the immutable origin of the files across fs.Sub.
+func EmbeddedFrontend(assets embed.FS, dir string) (fs.FS, error) {
+	sub, err := fs.Sub(assets, dir)
+	if err != nil {
+		return nil, err
+	}
+	return embeddedFrontend{sub}, nil
 }
 
 func newSPAHandler(fsys fs.FS) http.Handler {
@@ -51,13 +65,12 @@ func (h *spaHandler) serveFrontendFile(w http.ResponseWriter, r *http.Request, n
 	// asked for one.
 	setVary(w.Header(), "Accept-Encoding")
 
+	storedName := name
 	if clientAcceptsGzip(r.Header.Get("Accept-Encoding")) && h.fileExists(name+".gz") {
 		w.Header().Set("Content-Encoding", "gzip")
-		serveFSContent(w, r, h.fsys, name+".gz", name)
-		return
+		storedName += ".gz"
 	}
-
-	serveFSContent(w, r, h.fsys, name, name)
+	h.serveFSContent(w, r, storedName, name)
 }
 
 // cacheControlFor is keyed on the logical path rather than the stored one, because the gzip
@@ -79,9 +92,25 @@ func (h *spaHandler) fileExists(name string) bool {
 	return err == nil && !info.IsDir()
 }
 
-func serveFSContent(w http.ResponseWriter, r *http.Request, fsys fs.FS, storedName string, originalName string) {
-	data, err := fs.ReadFile(fsys, storedName)
-	if err != nil {
+func (h *spaHandler) serveFSContent(w http.ResponseWriter, r *http.Request, storedName, originalName string) {
+	var content io.ReadSeeker
+	if assets, ok := h.fsys.(embeddedFrontend); ok {
+		if file, err := assets.Open(storedName); err == nil {
+			defer func() {
+				if closeErr := file.Close(); closeErr != nil {
+					slog.Warn("failed to close embedded frontend file", "file", storedName, "error", closeErr)
+				}
+			}()
+			// embed.FS guarantees Seek for regular files. A directory is a failed read.
+			if seeker, seekable := file.(io.ReadSeeker); seekable {
+				content = seeker
+			}
+		}
+	} else if data, err := fs.ReadFile(h.fsys, storedName); err == nil {
+		// A filesystem read can fail after Open. Resolve it before committing headers.
+		content = bytes.NewReader(data)
+	}
+	if content == nil {
 		status := http.StatusNotFound
 		if originalName == "index.html" {
 			status = http.StatusServiceUnavailable
@@ -98,7 +127,7 @@ func serveFSContent(w http.ResponseWriter, r *http.Request, fsys fs.FS, storedNa
 		w.Header().Set("Content-Type", contentType)
 	}
 
-	http.ServeContent(w, r, originalName, time.Time{}, bytes.NewReader(data))
+	http.ServeContent(w, r, originalName, time.Time{}, content)
 }
 
 func cleanFrontendPath(requestPath string) string {

@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"main/internal/avatar"
 )
 
 // pngSignature is the prefix http.DetectContentType keys on to report image/png.
@@ -76,6 +78,40 @@ func TestAvatarUpload(t *testing.T) {
 	t.Run("valid image is stored", func(t *testing.T) {
 		uploadAvatarForTest(t, ctx, session.AccessToken)
 	})
+
+	for _, test := range []struct {
+		name      string
+		size      int
+		status    int
+		errorCode ErrorCode
+	}{
+		{name: "file just below limit", size: int(avatar.MaxFileSizeBytes - 1), status: http.StatusOK},
+		{name: "file at limit", size: int(avatar.MaxFileSizeBytes), status: http.StatusOK},
+		{name: "file one byte over limit", size: int(avatar.MaxFileSizeBytes + 1), status: http.StatusRequestEntityTooLarge, errorCode: CodeAvatarTooLarge},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			req := newAvatarUploadRequest(t, session.AccessToken, func(writer *multipart.Writer) {
+				part, err := writer.CreateFormFile("avatar", "boundary.png")
+				if err != nil {
+					t.Fatalf("create form file: %v", err)
+				}
+				data := make([]byte, test.size)
+				copy(data, pngSignature)
+				if _, err := part.Write(data); err != nil {
+					t.Fatalf("write form file: %v", err)
+				}
+			})
+
+			rec := httptest.NewRecorder()
+			ctx.handler.ServeHTTP(rec, req)
+			if rec.Code != test.status {
+				t.Fatalf("expected status %d, got %d: %s", test.status, rec.Code, rec.Body.String())
+			}
+			if test.errorCode != "" {
+				decodeErrorCode(t, rec.Body.Bytes(), string(test.errorCode))
+			}
+		})
+	}
 }
 
 func newAvatarUploadRequest(t *testing.T, token string, writeParts func(*multipart.Writer)) *http.Request {

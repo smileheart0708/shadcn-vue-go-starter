@@ -1,11 +1,29 @@
 package httpapi
 
 import (
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"testing/fstest"
 )
+
+type unreadableAssets struct{ fstest.MapFS }
+
+func (unreadableAssets) ReadFile(string) ([]byte, error) { return nil, fs.ErrPermission }
+
+func TestSPAHandlerReadFailure(t *testing.T) {
+	t.Parallel()
+
+	handler := newSPAHandler(unreadableAssets{fstest.MapFS{"index.html": {}, "assets/app.js": {}}})
+	for name, status := range map[string]int{"/": http.StatusServiceUnavailable, "/assets/app.js": http.StatusNotFound} {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, name, nil))
+		if w.Code != status || w.Header().Get("Cache-Control") != "" {
+			t.Errorf("GET %s returned %d, Cache-Control %q; want %d and no cache policy", name, w.Code, w.Header().Get("Cache-Control"), status)
+		}
+	}
+}
 
 func newTestSPAHandler() http.Handler {
 	return newSPAHandler(fstest.MapFS{

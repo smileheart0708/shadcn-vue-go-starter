@@ -1,8 +1,7 @@
 -- Baseline schema for the PostgreSQL dialect.
 --
--- Published migrations are immutable: internal/database/migrate compares the
--- SHA-256 of every applied file and refuses to start when one changes, so append
--- a new file instead of editing this one.
+-- This project updates its baseline directly. Existing databases must be reset
+-- after a change because internal/database/migrate checks each applied file's SHA-256.
 --
 -- Storage contract shared with every dialect: timestamps are Unix seconds in
 -- UTC, booleans are native BOOLEAN values.
@@ -29,10 +28,9 @@ WHERE email IS NOT NULL AND email <> '';
 CREATE UNIQUE INDEX users_owner_unique_idx ON users (role)
 WHERE role = 'owner';
 
-CREATE INDEX users_status_idx ON users (status);
-
--- Admin user list orders by created_at DESC, id DESC; without this index every page has
--- to sort the whole table before LIMIT can drop the rows it does not return.
+-- The wider status index costs more to maintain, but lets filtered pages stop at LIMIT.
+-- Its leading status column cannot provide global creation order for unfiltered pages.
+CREATE INDEX users_status_created_at_id_idx ON users (status, created_at DESC, id DESC);
 CREATE INDEX users_created_at_id_idx ON users (created_at DESC, id DESC);
 
 CREATE TABLE credentials (
