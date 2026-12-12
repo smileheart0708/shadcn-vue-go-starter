@@ -48,7 +48,7 @@ func newApplication(ctx context.Context, cfg config.Config, dataDir string, asse
 	if err != nil {
 		return nil, nil, fmt.Errorf("initialize installation: %w", err)
 	}
-	return httpapi.NewHandler(assets, install, dispatcher, logger, cfg.APIRequestLogEnabled), install, nil
+	return httpapi.NewHandler(assets, install, dispatcher, logger), install, nil
 }
 
 // reconcileAvatars deletes avatar files no user row references. Callers must run it

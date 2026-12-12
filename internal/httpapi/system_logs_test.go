@@ -14,8 +14,8 @@ import (
 
 // Regression: requestLogger wraps the ResponseWriter in statusRecorder. Without
 // an Unwrap method, http.ResponseController could not reach the underlying
-// Flusher and the SSE log stream failed with a 500 error whenever
-// API_REQUEST_LOG_ENABLED was true.
+// Flusher and the SSE log stream failed with a 500 error while request logging
+// was on.
 func TestRequestLoggerKeepsResponseControllerFlushable(t *testing.T) {
 	t.Parallel()
 

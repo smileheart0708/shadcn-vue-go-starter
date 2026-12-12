@@ -53,12 +53,10 @@ func NewInstalledAPI(options InstalledOptions) http.Handler {
 }
 
 // NewHandler keeps installation routes reachable throughout the process lifetime.
-func NewHandler(assets fs.FS, install *installation.Service, dispatch *Dispatcher, logger *slog.Logger, logRequests bool) http.Handler {
+func NewHandler(assets fs.FS, install *installation.Service, dispatch *Dispatcher, logger *slog.Logger) http.Handler {
 	r := chi.NewRouter()
 	r.Use(withErrorLogger(logger))
-	if logRequests {
-		r.Use(requestLogger(logger))
-	}
+	r.Use(requestLogger(logger))
 	registerInstallRoutes(r, installHandler{service: install})
 	r.NotFound(dispatch.ServeHTTP)
 	spa := newSPAHandler(assets)

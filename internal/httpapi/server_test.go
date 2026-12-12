@@ -791,7 +791,7 @@ func newTestContext(t *testing.T) *testContext {
 		}
 	})
 
-	ctx.handler = NewHandler(os.DirFS(distDir), installationService, dispatcher, logger, false)
+	ctx.handler = NewHandler(os.DirFS(distDir), installationService, dispatcher, logger)
 	return ctx
 }
 

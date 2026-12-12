@@ -10,9 +10,8 @@ import (
 )
 
 type Config struct {
-	DataDir              string
-	Port                 int
-	APIRequestLogEnabled bool
+	DataDir string
+	Port    int
 	// JWTSecret is an optional first-run seed. The signing secret itself lives in
 	// the database and always takes precedence over this value.
 	JWTSecret          string
@@ -46,11 +45,6 @@ func LoadConfig() (Config, error) {
 		return Config{}, err
 	}
 
-	apiRequestLogEnabled, err := getEnv("API_REQUEST_LOG_ENABLED", false)
-	if err != nil {
-		return Config{}, err
-	}
-
 	jwtSecret, err := getEnv("JWT_SECRET", "")
 	if err != nil {
 		return Config{}, err
@@ -77,14 +71,13 @@ func LoadConfig() (Config, error) {
 	}
 
 	return Config{
-		DataDir:              dataDir,
-		Port:                 port,
-		APIRequestLogEnabled: apiRequestLogEnabled,
-		JWTSecret:            jwtSecret,
-		JWTTTL:               jwtTTL,
-		RefreshIdleTTL:       refreshIdleTTL,
-		RefreshAbsoluteTTL:   refreshAbsoluteTTL,
-		RefreshCookieName:    refreshCookieName,
+		DataDir:            dataDir,
+		Port:               port,
+		JWTSecret:          jwtSecret,
+		JWTTTL:             jwtTTL,
+		RefreshIdleTTL:     refreshIdleTTL,
+		RefreshAbsoluteTTL: refreshAbsoluteTTL,
+		RefreshCookieName:  refreshCookieName,
 	}, nil
 }
 
